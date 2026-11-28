@@ -57,7 +57,9 @@ std::vector<float> read_nd2(const std::string& path, int& nb_frames, int& height
                              NormalizationParams* params = nullptr);
 std::vector<float> read_image(const std::string& path, int& nb_frames, int& height, int& width,
                                NormalizationParams* params = nullptr);
-bool write_localization_csv(const std::string& output_path, const LocalizationResult& result); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
+// frame_offset is added to the frame numbers written (used when only a frame range was localized).
+bool write_localization_csv(const std::string& output_path, const LocalizationResult& result,
+                            int frame_offset = 0);
 
 // --- Background estimation ---
 struct BackgroundResult {
@@ -166,7 +168,12 @@ bool run(const std::string& input_video_path, // Modified by Claude (claude-opus
          int shift = 1,
          bool verbose = false,
          const std::string& ext_imgs_path = "",
-         int batch_size = 0); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+         int batch_size = 0, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+         // Optional frame range (GUI preview): the whole video is read and normalised as in a full run,
+         // then only num_frames frames starting at first_frame (counted from 1) are localized.
+         // num_frames = 0 means all frames. Output frame numbers are those of the full video.
+         int first_frame = 1,
+         int num_frames = 0);
 
 // --- 2D density image generation --- // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
 void make_loc_depth_image(const std::string& output_path,

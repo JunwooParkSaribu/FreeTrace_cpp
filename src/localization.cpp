@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <cstdlib>
 #include <cstring>
+#include <cstddef> // std::ptrdiff_t
 #include <map>
 #include <filesystem>
 #ifdef _WIN32 // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
@@ -510,7 +511,8 @@ std::vector<float> read_image(const std::string& path, int& nb_frames, int& heig
 
 bool write_localization_csv( // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
     const std::string& output_path,
-    const LocalizationResult& result
+    const LocalizationResult& result,
+    int frame_offset
 ) {
     std::string filepath = output_path + "_loc.csv";
     std::ofstream ofs(filepath);
@@ -532,7 +534,7 @@ bool write_localization_csv( // Modified by Claude (claude-opus-4-6, Anthropic A
             int ws = static_cast<int>(std::sqrt(static_cast<float>(pdf.size())));
             float intensity = (pdf.size() > 0) ? pdf[pdf.size() / 2] : 0.0f;
             // x/y swap as in Python version
-            ofs << (frame + 1) << ","
+            ofs << (frame + 1 + frame_offset) << ","
                 << pos[1] << "," << pos[0] << "," << pos[2] << ","
                 << info[0] << "," << info[1] << "," << info[2] << ","
                 << info[3] << "," << intensity << "," << ws;
@@ -1883,7 +1885,9 @@ bool run(const std::string& input_video_path, // Modified by Claude (claude-opus
          int shift,
          bool verbose,
          const std::string& ext_imgs_path,
-         int batch_size) // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+         int batch_size, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+         int first_frame,
+         int num_frames)
 {
     try { // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
         std::filesystem::create_directories(output_path);
@@ -1911,6 +1915,30 @@ bool run(const std::string& input_video_path, // Modified by Claude (claude-opus
             std::cout << "No GPU detected. Running on CPU." << std::endl;
         }
     } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
+
+    // Optional frame range (GUI preview).
+    // The video above was read and normalised as a whole, exactly as in a full run; from here on
+    // only frames [first_frame, first_frame + num_frames) are kept and localized. Normalising a
+    // file that holds just these frames would use their own minimum and change the detections.
+    int frame_offset = 0;
+    if (num_frames > 0) {
+        frame_offset = std::clamp(first_frame - 1, 0, nb_frames - 1);
+        int n_keep = std::min(num_frames, nb_frames - frame_offset);
+        size_t fsize = static_cast<size_t>(height) * static_cast<size_t>(width);
+        images.erase(images.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(frame_offset + n_keep) * fsize),
+                     images.end());
+        images.erase(images.begin(),
+                     images.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(frame_offset) * fsize));
+        if (static_cast<int>(norm_params.frame_max_raw.size()) >= frame_offset + n_keep) {
+            std::vector<float> kept(norm_params.frame_max_raw.begin() + frame_offset,
+                                    norm_params.frame_max_raw.begin() + frame_offset + n_keep);
+            norm_params.frame_max_raw.swap(kept);
+        }
+        nb_frames = n_keep;
+        if (verbose)
+            std::cout << "Localizing frames " << (frame_offset + 1) << "-" << (frame_offset + n_keep)
+                      << " only (video normalised as a whole)." << std::endl;
+    }
 
     // Batch size — use parameter if given, otherwise compute dynamically // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
     int div_q;
@@ -2041,7 +2069,7 @@ bool run(const std::string& input_video_path, // Modified by Claude (claude-opus
     // LocalizationResult.bg_stats; does not modify coords/pdfs/infos used by tracking.
     compute_background_stats(result, images, nb_frames, height, width, norm_params);
 
-    if (!write_localization_csv(loc_output, result)) { // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
+    if (!write_localization_csv(loc_output, result, frame_offset)) {
         return false;
     }
     make_loc_depth_image(loc_output, result, /*multiplier=*/4, /*winsize=*/window_size, /*resolution=*/2);

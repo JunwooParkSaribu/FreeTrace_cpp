@@ -88,6 +88,9 @@ static void print_usage() { // Modified by Claude (claude-opus-4-6, Anthropic AI
               << "    --threshold F    Detection threshold (default: 1.0)\n"
               << "    --shift N        Shift (default: 1)\n"
               << "    --batch-size N   Batch size (default: auto, computed from available memory)\n" // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+              << "    --first-frame N  First frame to localize, counted from 1 (localize mode only; default: 1)\n"
+              << "    --num-frames N   Number of frames to localize (localize mode only; default: all).\n"
+              << "                     The video is still read and normalised as a whole.\n"
               << "    (GPU is used automatically if available)\n"
               << "\n"
               << "  Tracking options:\n"
@@ -294,6 +297,13 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
         std::string output = argv[3];
         int window = 7; float threshold = 1.0f; int shift = 1; int batch_sz = 0; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
         parse_loc_opts(argc, argv, 4, window, threshold, shift, batch_sz);
+        // Optional frame range, used by the GUI preview: the whole video is read and normalised,
+        // only these frames are localized (see freetrace::run).
+        int first_frame = 1, num_frames = 0;
+        for (int i = 4; i < argc; i++) {
+            if (std::strcmp(argv[i], "--first-frame") == 0 && i + 1 < argc) first_frame = std::stoi(argv[++i]);
+            else if (std::strcmp(argv[i], "--num-frames") == 0 && i + 1 < argc) num_frames = std::stoi(argv[++i]);
+        }
 
         std::cout << "FreeTrace - Localization" << std::endl;
         std::cout << "  Input:  " << input << std::endl;
@@ -301,7 +311,7 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
         std::cout << "  Window: " << window << ", Threshold: " << threshold
                   << ", Shift: " << shift << std::endl;
 
-        return freetrace::run(input, output, window, threshold, shift, /*verbose=*/true, "", batch_sz) ? 0 : 1; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+        return freetrace::run(input, output, window, threshold, shift, /*verbose=*/true, "", batch_sz, first_frame, num_frames) ? 0 : 1;
     } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
 
     // ---- Mode 3: Full pipeline (localization + tracking) ---- // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14

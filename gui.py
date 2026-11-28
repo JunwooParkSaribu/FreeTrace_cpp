@@ -441,11 +441,15 @@ class PreviewWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic 
             frame_maxes[frame_maxes == 0] = 1.0
             display_imgs /= frame_maxes.reshape(-1, 1, 1)
 
-            # Write first N frames to temp TIFF
+            # Run the binary on the original video, restricted to the preview frames.
+            # The binary reads and normalises the whole video exactly as in a full run, so the
+            # preview shows what the full run finds on these frames. (A temporary TIFF holding
+            # only these frames was normalised with their own minimum and gave extra detections.)
             preview_dir = os.path.join(os.path.dirname(self.video_path), "_preview_tmp")
             os.makedirs(preview_dir, exist_ok=True)
-            temp_tiff = os.path.join(preview_dir, "preview.tiff")
-            tifffile.imwrite(temp_tiff, imgs)
+            for stale in os.listdir(preview_dir):
+                if stale.endswith("_loc.csv"):
+                    os.remove(os.path.join(preview_dir, stale))
             self.log.emit("Running C++ localization...")
             self.progress.emit(25)
 
@@ -459,10 +463,12 @@ class PreviewWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic 
                 env["LD_LIBRARY_PATH"] = lib_dir + ":" + env.get("LD_LIBRARY_PATH", "")
 
             cmd = [
-                self.binary, "localize", temp_tiff, preview_dir,
+                self.binary, "localize", self.video_path, preview_dir,
                 "--window", str(self.window_size),
                 "--threshold", str(self.threshold),
                 "--shift", "1",
+                "--first-frame", str(start + 1),
+                "--num-frames", str(n),
             ]
             self.log.emit(f"$ {' '.join(cmd)}")
             popen_kw = dict(  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
@@ -490,16 +496,17 @@ class PreviewWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic 
                 self.finished.emit(False, f"C++ localize exited with code {proc.returncode}")
                 return
 
-            # Parse _loc.csv (columns: frame,x,y,...)
-            loc_csv = os.path.join(preview_dir, "preview_loc.csv")
-            if not os.path.exists(loc_csv):
-                self.finished.emit(False, f"Localization CSV not found: {loc_csv}")
+            # Parse <video>_loc.csv (columns: frame,x,y,...); frame numbers are those of the full video
+            loc_files = [f for f in os.listdir(preview_dir) if f.endswith("_loc.csv")]
+            if not loc_files:
+                self.finished.emit(False, f"Localization CSV not found in: {preview_dir}")
                 return
+            loc_csv = os.path.join(preview_dir, loc_files[0])
 
             loc_df = pd.read_csv(loc_csv)
             coords_per_frame = {}
             for frame_num in range(1, n + 1):
-                frame_data = loc_df[loc_df['frame'] == frame_num]
+                frame_data = loc_df[loc_df['frame'] == start + frame_num]
                 coords_per_frame[frame_num - 1] = list(
                     zip(frame_data['y'].values, frame_data['x'].values)
                 )
@@ -507,9 +514,8 @@ class PreviewWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic 
 
             # Cleanup temp files
             try:
-                os.remove(temp_tiff)
                 os.remove(loc_csv)
-                density_png = os.path.join(preview_dir, "preview_loc_2d_density.png")
+                density_png = loc_csv[:-len("_loc.csv")] + "_loc_2d_density.png"
                 if os.path.exists(density_png):
                     os.remove(density_png)
                 os.rmdir(preview_dir)
