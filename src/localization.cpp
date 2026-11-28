@@ -893,11 +893,37 @@ RegressionResult image_regression(
     // Unpack coefficients
     auto unpacked = unpack_coefs(coefs, win_w, win_h);
 
-    // If there are errors, retry with repeat+1 on a fresh copy
+    // Refit only the spots whose fit failed, with one more iteration (as in Python).
+    // Refitting every spot of the batch made the position of a spot depend on the other
+    // spots of its batch, hence on the batch size.
     if (!unpacked.err_indices.empty()) {
-        // Re-run with more iterations (imgs already modified, but guo handles it)
-        auto coefs2 = guo_algorithm(imgs, bgs, p0, nb_imgs, win_w, win_h, repeat + 1);
-        unpacked = unpack_coefs(coefs2, win_w, win_h);
+        const std::vector<int> refit_indices = unpacked.err_indices;
+        const int nb_refit = static_cast<int>(refit_indices.size());
+        // imgs was transformed in place by the first guo_algorithm call; the refit starts from
+        // those crops, as the whole-batch refit did.
+        std::vector<float> refit_imgs(static_cast<size_t>(nb_refit) * win_area);
+        std::vector<float> refit_bgs(static_cast<size_t>(nb_refit) * win_area);
+        for (int k = 0; k < nb_refit; ++k) {
+            const auto src = static_cast<std::ptrdiff_t>(refit_indices[k]) * win_area;
+            const auto dst = static_cast<std::ptrdiff_t>(k) * win_area;
+            std::copy_n(imgs.begin() + src, win_area, refit_imgs.begin() + dst);
+            std::copy_n(bgs.begin() + src, win_area, refit_bgs.begin() + dst);
+        }
+        auto refit_coefs = guo_algorithm(refit_imgs, refit_bgs, p0, nb_refit, win_w, win_h, repeat + 1);
+        auto refit = unpack_coefs(refit_coefs, win_w, win_h);
+        for (int k = 0; k < nb_refit; ++k) {
+            const int i = refit_indices[k];
+            unpacked.x_var[i] = refit.x_var[k];
+            unpacked.x_mu[i] = refit.x_mu[k];
+            unpacked.y_var[i] = refit.y_var[k];
+            unpacked.y_mu[i] = refit.y_mu[k];
+            unpacked.rho[i] = refit.rho[k];
+            unpacked.amp[i] = refit.amp[k];
+        }
+        // Spots that still fail after the refit
+        unpacked.err_indices.clear();
+        for (int e : refit.err_indices)
+            unpacked.err_indices.push_back(refit_indices[e]);
     }
 
     res.xs.resize(nb_imgs);
