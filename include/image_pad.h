@@ -41,6 +41,19 @@ std::vector<float> likelihood(
     int window_size1, int window_size2
 ); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
 
+// For every sliding window: i_raw, the height of the Gaussian PSF that best matches the window (it may be negative;
+// i_hat of likelihood() is this value with the negative ones set to 0), and centre, the centre pixel minus the mean
+// of the window. Both [nb_imgs * nb_crops]. g_bar: the Gaussian PSF minus its mean [window_size1 * window_size2].
+void window_values(
+    const std::vector<float>& crop_imgs,
+    const Image2D& gauss_grid,
+    int nb_imgs, int nb_crops,
+    int window_size1, int window_size2,
+    std::vector<float>& i_raw,
+    std::vector<float>& centre,
+    std::vector<float>& g_bar
+);
+
 std::vector<float> image_cropping(
     const std::vector<float>& extended_imgs,
     int nb_imgs, int row_size, int col_size,

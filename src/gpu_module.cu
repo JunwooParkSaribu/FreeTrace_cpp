@@ -4,9 +4,62 @@
 #include <cstdio>
 #include <cmath>
 #include <algorithm>
+#include <new>
+#include <vector>
 
 namespace freetrace {
 namespace gpu {
+
+// Memory of the card taken by one function. It is given back when the function ends, also when it ends with an
+// error. When the card cannot give the memory, std::bad_alloc is thrown: the caller then works on fewer frames at
+// once, or on the CPU.
+namespace {
+struct DeviceMemory {
+    std::vector<void*> blocks;
+    template <typename T>
+    void take(T** pointer, size_t bytes) {
+        void* p = nullptr;
+        *pointer = nullptr;
+        if (cudaMalloc(&p, bytes > 0 ? bytes : 1) != cudaSuccess) {
+            cudaGetLastError();          // the error is handled here: do not leave it for the next call
+            throw std::bad_alloc();
+        }
+        blocks.push_back(p);
+        *pointer = static_cast<T*>(p);
+    }
+    ~DeviceMemory() {
+        for (void* p : blocks) cudaFree(p);
+    }
+};
+
+// A call of the CUDA library that fails must not go unnoticed: the buffers of the computer would keep their zeros,
+// and the step would be accepted with no localization in it.
+void check(cudaError_t status, const char* what) {
+    if (status == cudaSuccess) return;
+    cudaGetLastError();              // the error is handled here: do not leave it for the next call
+    if (status == cudaErrorMemoryAllocation) throw std::bad_alloc();
+    throw CardError(std::string(what) + ": " + cudaGetErrorString(status));
+}
+const char* const TO_CARD = "copy to the graphics card";
+const char* const FROM_CARD = "copy from the graphics card";
+const char* const LAUNCH = "start of a computation on the graphics card";
+} // namespace
+
+__global__ void warm_up_kernel(float* value) {
+    value[0] = 1.0f;
+}
+
+void warm_up() {
+    // One small block and one small computation: the CUDA context is created and the code of this module is sent
+    // to the card. Nothing is reported from here; a card that does not work shows in the first real call.
+    float* d_value = nullptr;
+    if (cudaMalloc(&d_value, sizeof(float)) == cudaSuccess) {
+        warm_up_kernel<<<1, 1>>>(d_value);
+        cudaDeviceSynchronize();
+        cudaFree(d_value);
+    }
+    cudaGetLastError();
+}
 
 // ============================================================
 // GPU availability check
@@ -110,17 +163,18 @@ std::vector<float> likelihood_gpu(
     size_t img_size = nb_imgs * sizeof(float);
     size_t out_size = total * sizeof(float);
 
-    cudaMalloc(&d_crop, crop_size);
-    cudaMalloc(&d_gbar, gbar_size);
-    cudaMalloc(&d_bgsq, img_size);
-    cudaMalloc(&d_bgm, img_size);
-    cudaMalloc(&d_L, out_size);
+    DeviceMemory card;
+    card.take(&d_crop, crop_size);
+    card.take(&d_gbar, gbar_size);
+    card.take(&d_bgsq, img_size);
+    card.take(&d_bgm, img_size);
+    card.take(&d_L, out_size);
 
     // Copy to device
-    cudaMemcpy(d_crop, crop_imgs.data(), crop_size, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_gbar, g_bar.data(), gbar_size, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_bgsq, bg_squared_sums.data(), img_size, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_bgm, bg_means.data(), img_size, cudaMemcpyHostToDevice);
+    check(cudaMemcpy(d_crop, crop_imgs.data(), crop_size, cudaMemcpyHostToDevice), TO_CARD);
+    check(cudaMemcpy(d_gbar, g_bar.data(), gbar_size, cudaMemcpyHostToDevice), TO_CARD);
+    check(cudaMemcpy(d_bgsq, bg_squared_sums.data(), img_size, cudaMemcpyHostToDevice), TO_CARD);
+    check(cudaMemcpy(d_bgm, bg_means.data(), img_size, cudaMemcpyHostToDevice), TO_CARD);
 
     // Launch kernel
     int block_size = 256;
@@ -130,18 +184,90 @@ std::vector<float> likelihood_gpu(
         nb_imgs, nb_crops, surface_window
     );
 
+    check(cudaGetLastError(), LAUNCH);
+
     // Copy result back
     std::vector<float> L(total);
-    cudaMemcpy(L.data(), d_L, out_size, cudaMemcpyDeviceToHost);
+    check(cudaMemcpy(L.data(), d_L, out_size, cudaMemcpyDeviceToHost), FROM_CARD);
 
-    // Free device memory
-    cudaFree(d_crop);
-    cudaFree(d_gbar);
-    cudaFree(d_bgsq);
-    cudaFree(d_bgm);
-    cudaFree(d_L);
+    return L;                                // the memory of the card is given back by `card`
+}
 
-    return L;
+// ============================================================
+// Values of the sliding windows for the likelihood with the noise of the image (see noise_map.h)
+// ============================================================
+// Each thread handles one (img, crop) pair: the window minus its mean, its dot product with g_bar divided by
+// g_squared_sum, and its centre pixel minus the mean.
+
+__global__ void window_values_kernel(
+    const float* __restrict__ crop_imgs,   // [nb_imgs * nb_crops * sw]
+    const float* __restrict__ g_bar,       // [sw]
+    double g_squared_sum,
+    float* __restrict__ i_raw,             // [nb_imgs * nb_crops]
+    float* __restrict__ centre,            // [nb_imgs * nb_crops]
+    int total, int surface_window
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    size_t base = (size_t)idx * surface_window;
+    double mean = 0.0;
+    for (int p = 0; p < surface_window; ++p)
+        mean += (double)crop_imgs[base + p];
+    mean /= surface_window;
+
+    double dot_val = 0.0;
+    for (int p = 0; p < surface_window; ++p)
+        dot_val += ((double)crop_imgs[base + p] - mean) * (double)g_bar[p];
+
+    i_raw[idx] = (float)(dot_val / g_squared_sum);
+    centre[idx] = (float)((double)crop_imgs[base + surface_window / 2] - mean);
+}
+
+void window_values_gpu(
+    const std::vector<float>& crop_imgs,
+    const std::vector<float>& gauss_grid_data,
+    float g_mean,
+    int nb_imgs, int nb_crops,
+    int surface_window,
+    std::vector<float>& i_raw,
+    std::vector<float>& centre
+) {
+    // g_bar and its sum of squares on the CPU (in double, as the CPU path)
+    std::vector<float> g_bar(surface_window);
+    for (int i = 0; i < surface_window; ++i)
+        g_bar[i] = gauss_grid_data[i] - g_mean;
+    double g_squared_sum = 0.0;
+    for (int i = 0; i < surface_window; ++i)
+        g_squared_sum += (double)g_bar[i] * (double)g_bar[i];
+
+    int total = nb_imgs * nb_crops;
+
+    float *d_crop, *d_gbar, *d_raw, *d_centre;
+    size_t crop_size = (size_t)nb_imgs * nb_crops * surface_window * sizeof(float);
+    size_t gbar_size = surface_window * sizeof(float);
+    size_t out_size = (size_t)total * sizeof(float);
+
+    DeviceMemory card;
+    card.take(&d_crop, crop_size);
+    card.take(&d_gbar, gbar_size);
+    card.take(&d_raw, out_size);
+    card.take(&d_centre, out_size);
+
+    check(cudaMemcpy(d_crop, crop_imgs.data(), crop_size, cudaMemcpyHostToDevice), TO_CARD);
+    check(cudaMemcpy(d_gbar, g_bar.data(), gbar_size, cudaMemcpyHostToDevice), TO_CARD);
+
+    int block_size = 256;
+    int grid_size = (total + block_size - 1) / block_size;
+    window_values_kernel<<<grid_size, block_size>>>(
+        d_crop, d_gbar, g_squared_sum, d_raw, d_centre, total, surface_window
+    );
+    check(cudaGetLastError(), LAUNCH);
+
+    i_raw.resize(total);
+    centre.resize(total);
+    check(cudaMemcpy(i_raw.data(), d_raw, out_size, cudaMemcpyDeviceToHost), FROM_CARD);
+    check(cudaMemcpy(centre.data(), d_centre, out_size, cudaMemcpyDeviceToHost), FROM_CARD);
 }
 
 // ============================================================
@@ -209,14 +335,15 @@ std::vector<float> image_cropping_gpu(
     size_t ext_size = (size_t)nb_imgs * row_size * col_size * sizeof(float);
     size_t crop_size = (size_t)total * sizeof(float);
 
-    cudaMalloc(&d_ext, ext_size);
-    cudaMalloc(&d_cropped, crop_size);
-    cudaMalloc(&d_rows, n_rows * sizeof(int));
-    cudaMalloc(&d_cols, n_cols * sizeof(int));
+    DeviceMemory card;
+    card.take(&d_ext, ext_size);
+    card.take(&d_cropped, crop_size);
+    card.take(&d_rows, n_rows * sizeof(int));
+    card.take(&d_cols, n_cols * sizeof(int));
 
-    cudaMemcpy(d_ext, extended_imgs.data(), ext_size, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_rows, row_indices.data(), n_rows * sizeof(int), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_cols, col_indices.data(), n_cols * sizeof(int), cudaMemcpyHostToDevice);
+    check(cudaMemcpy(d_ext, extended_imgs.data(), ext_size, cudaMemcpyHostToDevice), TO_CARD);
+    check(cudaMemcpy(d_rows, row_indices.data(), n_rows * sizeof(int), cudaMemcpyHostToDevice), TO_CARD);
+    check(cudaMemcpy(d_cols, col_indices.data(), n_cols * sizeof(int), cudaMemcpyHostToDevice), TO_CARD);
 
     int block_size = 256;
     int grid_size = (total + block_size - 1) / block_size;
@@ -227,13 +354,10 @@ std::vector<float> image_cropping_gpu(
         window_size0, window_size1, patch_size
     );
 
-    std::vector<float> cropped(total);
-    cudaMemcpy(cropped.data(), d_cropped, crop_size, cudaMemcpyDeviceToHost);
+    check(cudaGetLastError(), LAUNCH);
 
-    cudaFree(d_ext);
-    cudaFree(d_cropped);
-    cudaFree(d_rows);
-    cudaFree(d_cols);
+    std::vector<float> cropped(total);
+    check(cudaMemcpy(cropped.data(), d_cropped, crop_size, cudaMemcpyDeviceToHost), FROM_CARD);
 
     return cropped;
 }
@@ -455,11 +579,12 @@ void compute_background_gpu(
     // Allocate device memory
     float *d_imgs, *d_means, *d_stds;
     size_t imgs_size = (size_t)nb_imgs * pixel_count * sizeof(float);
-    cudaMalloc(&d_imgs, imgs_size);
-    cudaMalloc(&d_means, nb_imgs * sizeof(float));
-    cudaMalloc(&d_stds, nb_imgs * sizeof(float));
+    DeviceMemory card;
+    card.take(&d_imgs, imgs_size);
+    card.take(&d_means, nb_imgs * sizeof(float));
+    card.take(&d_stds, nb_imgs * sizeof(float));
 
-    cudaMemcpy(d_imgs, imgs.data(), imgs_size, cudaMemcpyHostToDevice);
+    check(cudaMemcpy(d_imgs, imgs.data(), imgs_size, cudaMemcpyHostToDevice), TO_CARD);
 
     int block_size = 256; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
     size_t smem_size = block_size * sizeof(double) + 101 * sizeof(int);
@@ -467,12 +592,10 @@ void compute_background_gpu(
         d_imgs, d_means, d_stds, nb_imgs, pixel_count
     ); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
 
-    cudaMemcpy(out_means, d_means, nb_imgs * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(out_stds, d_stds, nb_imgs * sizeof(float), cudaMemcpyDeviceToHost);
+    check(cudaGetLastError(), LAUNCH);
 
-    cudaFree(d_imgs);
-    cudaFree(d_means);
-    cudaFree(d_stds);
+    check(cudaMemcpy(out_means, d_means, nb_imgs * sizeof(float), cudaMemcpyDeviceToHost), FROM_CARD);
+    check(cudaMemcpy(out_stds, d_stds, nb_imgs * sizeof(float), cudaMemcpyDeviceToHost), FROM_CARD);
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
 
 } // namespace gpu

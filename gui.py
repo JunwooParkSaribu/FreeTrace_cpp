@@ -50,14 +50,14 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox, QSpinBox, QFileDialog, QTextEdit, QSplitter,
     QTabWidget, QScrollArea, QProgressBar, QMessageBox, QRadioButton,
     QButtonGroup, QGraphicsView, QGraphicsScene, QGraphicsEllipseItem,
-    QGraphicsPathItem, QComboBox, QSlider, QSizePolicy,
+    QGraphicsPathItem, QGraphicsItem, QComboBox, QSlider, QSizePolicy,
 )
 
 # Base window size — font sizes are defined relative to this
 _BASE_W, _BASE_H = 1920, 1080
 
 # Current version — used for update check against GitHub releases  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-20
-_VERSION = "1.6.3.0"
+_VERSION = "1.6.4.0"
 _GITHUB_REPO = "JunwooParkSaribu/FreeTrace_cpp"
 
 # Generate arrow icon PNGs for spin box buttons (CSS border-triangles don't work in Qt) # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16
@@ -247,6 +247,11 @@ class FreeTraceWorker(QThread):
             self.log.emit(f"$ {' '.join(cmd)}")
             self.log.emit("")
             self.progress.emit(5, "Running...")
+            shown = [5]
+
+            def _emit_progress(value, label):
+                shown[0] = max(shown[0], value)         # the bar never steps back
+                self.progress.emit(shown[0], label)
 
             env = os.environ.copy() # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16
             # Set library path so freetrace finds bundled dylibs/shared libs
@@ -304,9 +309,8 @@ class FreeTraceWorker(QThread):
                 if not line.startswith("PROGRESS:") and not line.startswith("PROGRESS_BATCH:"):
                     self.log.emit(line)
                     # Collect error/failure lines for the error dialog
-                    line_lower = line.lower()
-                    if any(kw in line_lower for kw in ("error", "failed", "cannot", "exception", "err:")):
-                        self._error_lines.append(line)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-20
+                    if _is_error_line(line):
+                        self._error_lines.append(line)
 
                 # Parse progress from output  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
                 # Batch file header: PROGRESS_BATCH:<idx>:<total>:<filename>
@@ -321,8 +325,8 @@ class FreeTraceWorker(QThread):
                         self._current_stage = "loc"
                         fname = bparts[3]
                         batch_base = int(self._batch_file_idx * 100 / self._batch_total_files)
-                        self.progress.emit(min(batch_base, 99),
-                                           f"[{self._batch_file_idx+1}/{self._batch_total_files}] {fname}")
+                        _emit_progress(min(batch_base, 99),
+                                       f"[{self._batch_file_idx+1}/{self._batch_total_files}] {fname}")
                     continue
 
                 # Stage banners → set current stage
@@ -358,10 +362,10 @@ class FreeTraceWorker(QThread):
                         idx = self._batch_file_idx
                         overall = int((idx * 100 + file_pct) / n)
                         batch_prefix = f"[{idx+1}/{n}] " if n > 1 else ""
-                        self.progress.emit(min(overall, 99), f"{batch_prefix}{label}")
+                        _emit_progress(min(overall, 99), f"{batch_prefix}{label}")
                 elif "Batch complete" in line:
                     self._batch_summary = line
-                    self.progress.emit(95, "Finishing")  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
+                    _emit_progress(95, "Finishing")
 
                 if self._cancel:
                     break
@@ -378,73 +382,155 @@ class FreeTraceWorker(QThread):
                 # Partial success in batch mode — not a critical error
                 self.progress.emit(100, "Done (with errors)")
                 self.finished.emit(True, f"BATCH_PARTIAL|{self.output_dir}|{self._batch_summary}")
-            else:  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-20
-                if self._error_lines:
-                    detail = "\n".join(self._error_lines[-5:])  # last 5 error lines
-                    self.finished.emit(False, f"{detail}")
-                else:
-                    self.finished.emit(False, f"Process exited with code {rc}")  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-20
+            else:
+                self.finished.emit(False, _failure_text(self._error_lines, rc, "The run", 5))
 
         except Exception as e:
             self.log.emit(str(e))
             self.finished.emit(False, f"Error: {e}")
 
 
+_ERROR_WORDS = ("error", "failed", "cannot", "exception", "err:", "bad_alloc", "out of memory")
+_MEMORY_WORDS = ("bad_alloc", "out of memory", "not enough memory", "insufficient memory")
+
+
+def _is_error_line(line):
+    """True for an output line of the freetrace program that reports a problem. Names of files and folders are left
+    out of the test: a video called 'failed_cells.tif' or a folder called 'my error tests' does not make a line an
+    error. A path ends the test (a folder name may hold spaces, so what follows cannot be told from it); of the word
+    that holds the path, the part before it still counts ('Error:/home/...')."""
+    kept = []
+    for word in line.lower().split():
+        if "/" in word or "\\" in word:
+            kept.append(word.replace("\\", "/").split("/")[0])
+            break
+        if any(ending in word for ending in (".tif", ".nd2", ".csv", ".png")):
+            continue
+        kept.append(word)
+    text = " ".join(kept)
+    return any(word in text for word in _ERROR_WORDS)
+
+
+def _failure_text(error_lines, returncode, what, keep):
+    """The text of the box for a run of the freetrace program that did not finish: the reason it gave itself (its last
+    error lines), and what its end says when it gave none, when the system stopped it, or when its lines speak of
+    the memory without saying it in plain words."""
+    lines = list(error_lines[-keep:])
+    plain = any("not enough memory" in line.lower() for line in lines)
+    about_memory = any(word in line.lower() for line in lines for word in _MEMORY_WORDS)
+    if returncode is not None and returncode < 0 or not lines:
+        lines.append(_exit_reason(returncode, what))
+    if about_memory and not plain and not (returncode is not None and returncode == -9):
+        # (after signal 9 the line above already speaks of the memory)
+        lines.append("The memory (RAM) ran out: close other programs, or use a smaller PSF width, "
+                     "or a shorter or cropped video.")
+    return "\n".join(lines)
+
+
+def _exit_reason(returncode, what="The run"):
+    """Why the freetrace program ended, in words for the user, when it gave no reason itself."""
+    if returncode is not None and returncode < 0:
+        # ended by a signal (Linux, macOS): the system stops a program that takes more memory than there is
+        try:
+            name = signal.Signals(-returncode).name
+        except ValueError:
+            name = f"signal {-returncode}"
+        if -returncode == 9:
+            return (f"{what} was stopped by the system ({name}). The usual cause is that the memory (RAM) ran out: "
+                    "close other programs, or use a smaller PSF width, or a shorter or cropped video.")
+        return f"{what} stopped unexpectedly ({name}) — see the log."
+    return f"{what} stopped with an error (exit code {returncode}) — see the log."
+
+
 # ---------------------------------------------------------------------------
 # Preview worker — runs localization on first N frames via C++ binary
 # ---------------------------------------------------------------------------
-class PreviewWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
-    """Run C++ localization on the first N frames for quick preview."""
+class PreviewWorker(QThread):
+    """Run C++ localization on the N middle frames of the video for quick preview."""
     log = pyqtSignal(str)
     progress = pyqtSignal(int)          # percent 0-100
     finished = pyqtSignal(bool, str)    # success, message
     result_ready = pyqtSignal(object, object)  # (images_array, coords_per_frame dict)
 
-    def __init__(self, binary: str, video_path: str, window_size: int,
+    def __init__(self, binary: str, video_path: str, psf_sigma: float,
                  threshold: float, n_frames: int = 50):
         super().__init__()
         self.binary = binary
         self.video_path = video_path
-        self.window_size = window_size
+        self.psf_sigma = psf_sigma
         self.threshold = threshold
         self.n_frames = n_frames
 
-    def run(self):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
+    @staticmethod
+    def _remove_preview_folder(preview_dir):
+        """Takes the temporary folder of the Preview away again (with the files the program wrote into it)."""
+        try:
+            for name in os.listdir(preview_dir):
+                if name.endswith("_loc.csv") or name.endswith("_loc_2d_density.png"):
+                    os.remove(os.path.join(preview_dir, name))
+            os.rmdir(preview_dir)
+        except OSError:
+            pass
+
+    def run(self):
         import traceback
         import tifffile
         try:
-            # Read and slice first N frames
-            self.log.emit("Reading video...")  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
+            # Read and slice the N middle frames
+            self.log.emit("Reading video...")
             if self.video_path.lower().endswith(".nd2"):
                 import nd2
-                all_imgs = np.array(nd2.imread(self.video_path))
-                if len(all_imgs.shape) == 2:
-                    all_imgs = all_imgs[np.newaxis, ...]
-                total = len(all_imgs)
-                n = min(self.n_frames, total)
-                start = max(0, total // 2 - n // 2)
-                imgs = all_imgs[start:start + n]
+                imgs = None
+                # Only the preview frames are read: a whole ND2 file can be larger than the free memory.
+                try:
+                    with nd2.ND2File(self.video_path) as nd2_file:
+                        if len(nd2_file.shape) == 3 and hasattr(nd2_file, "read_frame"):
+                            total = int(nd2_file.shape[0])
+                            n = min(self.n_frames, total)
+                            start = max(0, total // 2 - n // 2)
+                            imgs = np.stack([np.asarray(nd2_file.read_frame(i)) for i in range(start, start + n)])
+                            if imgs.shape[1:] != tuple(nd2_file.shape[1:]):
+                                imgs = None
+                except MemoryError:
+                    raise
+                except Exception:
+                    imgs = None
+                if imgs is None:
+                    # a file with another layout (or an older nd2 library): read it whole, as before
+                    all_imgs = np.array(nd2.imread(self.video_path))
+                    if len(all_imgs.shape) == 2:
+                        all_imgs = all_imgs[np.newaxis, ...]
+                    total = len(all_imgs)
+                    n = min(self.n_frames, total)
+                    start = max(0, total // 2 - n // 2)
+                    imgs = all_imgs[start:start + n]
             else:
                 with tifffile.TiffFile(self.video_path) as tif:
                     total = len(tif.pages)
                     n = min(self.n_frames, total)
                     start = max(0, total // 2 - n // 2)
-                    imgs = np.stack([tif.pages[i].asarray() for i in range(start, start + n)])  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
-            self.log.emit(f"Loaded {n} frames for preview (frames {start}–{start + n - 1} of {total}).")
+                    imgs = np.stack([tif.pages[i].asarray() for i in range(start, start + n)])
+            # frame numbers as in the result files: the first frame of the video is frame 1
+            self.first_frame = start + 1
+            self.total_frames = total
+            self.log.emit(f"Loaded {n} frames for preview (frames {start + 1}–{start + n} of {total}).")
             self.progress.emit(15)
 
             # Normalize for display (same as FreeTrace read_tif)
             s_min = imgs.min()
             s_max = imgs.max()
-            display_imgs = ((imgs.astype(np.float32) - s_min) / max(s_max - s_min, 1e-9))
+            # (the difference is taken in floating point: in the video's own whole-number type it can wrap around)
+            display_imgs = ((imgs.astype(np.float32) - float(s_min)) / max(float(s_max) - float(s_min), 1e-9))
             frame_maxes = display_imgs.max(axis=(1, 2))
             frame_maxes[frame_maxes == 0] = 1.0
             display_imgs /= frame_maxes.reshape(-1, 1, 1)
 
             # Run the binary on the original video, restricted to the preview frames.
             # The binary reads and normalises the whole video exactly as in a full run, so the
-            # preview shows what the full run finds on these frames. (A temporary TIFF holding
-            # only these frames was normalised with their own minimum and gave extra detections.)
+            # preview shows what the full run finds on these frames, apart from some spots within a
+            # few pixels of the frame edge (the random padding around a frame depends on where the
+            # frame falls in the run). (A temporary TIFF holding only these frames was normalised
+            # with their own minimum and gave extra detections.)
             preview_dir = os.path.join(os.path.dirname(self.video_path), "_preview_tmp")
             os.makedirs(preview_dir, exist_ok=True)
             for stale in os.listdir(preview_dir):
@@ -464,7 +550,7 @@ class PreviewWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic 
 
             cmd = [
                 self.binary, "localize", self.video_path, preview_dir,
-                "--window", str(self.window_size),
+                "--psf-sigma", str(self.psf_sigma),
                 "--threshold", str(self.threshold),
                 "--shift", "1",
                 "--first-frame", str(start + 1),
@@ -483,32 +569,48 @@ class PreviewWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic 
                 pfn = _make_preexec_fn()
                 if pfn:
                     popen_kw["preexec_fn"] = pfn
-            proc = subprocess.Popen(cmd, **popen_kw)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
-            _attach_job_object(proc)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
+            proc = subprocess.Popen(cmd, **popen_kw)
+            _attach_job_object(proc)
+            error_lines = []
             for line in proc.stdout:
                 line = line.rstrip("\n")
+                if line.startswith("PROGRESS"):
+                    # PROGRESS:<percent>:<label> lines are for the progress bar (25 to 80 % of the Preview), not the log
+                    parts = line.split(":", 2)
+                    if len(parts) == 3 and parts[1].isdigit():
+                        self.progress.emit(25 + int(0.55 * min(int(parts[1]), 100)))
+                    continue
                 if not line.startswith("TIFFReadDirectory: Warning"):
                     self.log.emit(line)
+                    if _is_error_line(line):
+                        error_lines.append(line)
             proc.wait()
             self.progress.emit(80)
 
             if proc.returncode != 0:
-                self.finished.emit(False, f"C++ localize exited with code {proc.returncode}")
+                self._remove_preview_folder(preview_dir)
+                self.finished.emit(False, _failure_text(error_lines, proc.returncode, "The preview", 3))
                 return
 
             # Parse <video>_loc.csv (columns: frame,x,y,...); frame numbers are those of the full video
             loc_files = [f for f in os.listdir(preview_dir) if f.endswith("_loc.csv")]
             if not loc_files:
+                self._remove_preview_folder(preview_dir)
                 self.finished.emit(False, f"Localization CSV not found in: {preview_dir}")
                 return
             loc_csv = os.path.join(preview_dir, loc_files[0])
 
             loc_df = pd.read_csv(loc_csv)
+            # (y, x, dark): a dark spot of an interferometric video has a negative amplitude
+            has_amp = 'amp' in loc_df.columns
             coords_per_frame = {}
+            n_dark = 0
             for frame_num in range(1, n + 1):
                 frame_data = loc_df[loc_df['frame'] == start + frame_num]
+                dark = (frame_data['amp'].values < 0) if has_amp else np.zeros(len(frame_data), dtype=bool)
+                n_dark += int(dark.sum())
                 coords_per_frame[frame_num - 1] = list(
-                    zip(frame_data['y'].values, frame_data['x'].values)
+                    zip(frame_data['y'].values, frame_data['x'].values, dark)
                 )
             self.progress.emit(95)
 
@@ -523,13 +625,47 @@ class PreviewWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic 
                 pass
 
             total = sum(len(v) for v in coords_per_frame.values())
-            self.log.emit(f"Preview done — {total} molecules found in {n} frames.")
+            both = f" ({total - n_dark} bright, {n_dark} dark)" if n_dark else ""
+            self.log.emit(f"Preview done — {total} molecules found in {n} frames{both}.")
             self.result_ready.emit(display_imgs, coords_per_frame)
             self.finished.emit(True, "Preview complete.")
+        except MemoryError:
+            reason = ("Not enough memory (RAM) to show the preview frames. "
+                      "Close other programs, or use a cropped video.")
+            self.log.emit(reason)
+            self.finished.emit(False, reason)
         except Exception:
             self.log.emit(traceback.format_exc())
             self.finished.emit(False, "Preview failed — see log.")
     # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
+
+
+# ---------------------------------------------------------------------------
+# Preview view — keeps the previewed frame fitted to the view
+# ---------------------------------------------------------------------------
+class PreviewView(QGraphicsView):
+    """The picture of the Preview tab. It is fitted to the view again whenever the view is shown or resized. (It
+    used to be fitted only when a frame was drawn: the first frame is drawn while the tab is still hidden, and after
+    a resize of the window the picture stayed too large or too small until the slider was moved.)"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # the picture always fits, so no scroll bars (they would change the size of the view while it is fitted)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+    def fit_picture(self):
+        scene = self.scene()
+        if scene is not None and scene.sceneRect().width() > 0 and scene.sceneRect().height() > 0:
+            self.fitInView(scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_picture()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.fit_picture()
 
 
 # ---------------------------------------------------------------------------
@@ -1096,6 +1232,11 @@ def _compute_sigma_loc_per_spot(loc_df):
     ws_arr = loc_df['window_size'].to_numpy(dtype=np.int32)
     bg_var = loc_df['bg_var'].to_numpy(dtype=np.float64)
     flux = loc_df['integrated_flux'].to_numpy(dtype=np.float64)
+    # A dark spot of an interferometric video has a negative amplitude and a negative flux: the flux is counted in
+    # the sign of the amplitude (the precision depends on the size of the spot, not on its sign). A file without the
+    # column 'amp' (before version 1.6.4) holds bright spots only.
+    if 'amp' in loc_df.columns:
+        flux = np.where(loc_df['amp'].to_numpy(dtype=np.float64) < 0, -flux, flux)
 
     n = len(loc_df)
     sig_loc_px = np.full(n, np.nan)
@@ -3388,14 +3529,15 @@ class GeminiChatWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthrop
         "parametrized by the Hurst exponent H, which FreeTrace uses to score trajectory links, "
         "(3) anomalous diffusion classification via a neural network that estimates H.\n\n"  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
         "Key parameters users can set in the GUI:\n"
-        "- Window size: size of the sub-image for localization (default 7)\n"
-        "- Threshold: intensity threshold for spot detection (default 50)\n"
-        "- Min trajectory length: minimum number of points to keep a trajectory (default 7)\n"
+        "- PSF width: standard deviation (sigma) of a spot in pixels (default 1.0); "
+        "the sub-image for localization is set from it\n"
+        "- Detection threshold: how far above the noise of the image a spot must be to be kept (default 1.0); "
+        "lower values detect more spots, less sure ones included\n"
+        "- Min trajectory length: minimum number of points to keep a trajectory (default 3)\n"
         "- Graph depth: search depth for trajectory linking (default 3)\n"
-        "- Jump threshold: maximum allowed jump distance between frames (default 2.8)\n"
-        "- FBM mode: enable/disable fBm classification\n"
-        "- GPU: enable/disable GPU acceleration for the neural network\n"
-        "- Save video: export a video of the tracking result\n\n"
+        "- Jump threshold: maximum allowed jump distance between frames, in pixels "
+        "(default 0 = inferred automatically)\n"
+        "- FBM mode: enable/disable fBm classification\n\n"
         "Answer questions about FreeTrace clearly and concisely. "
         "You can also answer general science questions — microscopy, biophysics, "
         "diffusion, image processing, statistics, and related topics. "
@@ -3760,16 +3902,20 @@ class FreeTraceGUI(QMainWindow):
     # Predefined Q&A database (offline, no API needed)
     _PREDEFINED_QA = [  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-21
         {
-            "keywords": ["window size", "window_size", "sub-image", "subimage",
+            "keywords": ["psf width", "psf sigma", "psf_sigma", "sigma", "window size", "window_size",
+                         "sub-image", "subimage",
                          "crop size", "roi size", "patch size", "box size", "spot size",
                          "psf", "point spread function"],
-            "question": "What is the window size parameter?",
+            "question": "What is the PSF width parameter?",
             "answer": (
-                "Window size defines the side length (in pixels) of the square sub-image "
-                "extracted around each detected spot for Gaussian fitting during localization. "
-                "Default is 7. Increase it for larger PSFs (point spread functions); too small "
-                "a window size increases the estimation bias. Decrease it for dense samples "
-                "to avoid overlapping spots."
+                "PSF width is the standard deviation (sigma, in pixels) of a spot, i.e. of the "
+                "PSF (point spread function). Default is 1.0. FreeTrace searches for spots of "
+                "this width, and sets the side length of the square sub-image (window) used for "
+                "detection and Gaussian fitting from it, so that the window contains the PSF: "
+                "2 x ceil(3 x sigma) + 1 pixels (7 for sigma 1.0, 11 for 1.5, 13 for 2.0). "
+                "Choose the value closest to your spots and check the result with Preview. "
+                "A larger value means a larger window, which is slower and, in dense samples, "
+                "more often contains neighbouring spots."
             ),
         },
         {
@@ -3777,11 +3923,15 @@ class FreeTraceGUI(QMainWindow):
                          "brightness", "signal", "noise", "snr", "dim", "bright"],
             "question": "What does the threshold parameter do?",
             "answer": (
-                "Threshold is a multiplier applied to the frame-specific detection threshold "
-                "computed from the background statistics (mean and standard deviation). "
-                "Default is 1.0. Lower values (e.g. 0.5) increase detection sensitivity "
-                "and detect dimmer particles but may increase false positives; higher values "
-                "(e.g. 2.0) suppress weak detections and keep only bright spots."
+                "The detection threshold sets how far above the noise of the image a spot must be "
+                "to be kept. The noise is measured from the image itself, in blocks. "
+                "Default is 1.0: a spot is kept when its fitted height is about 6 times its "
+                "uncertainty (for a PSF width of 1.0, a peak of 4 to 5 times the noise of one pixel; "
+                "for 2.0, about 2 times). Lower values (e.g. 0.6) detect dimmer particles but let "
+                "noise in: around 0.5, one to a few false detections per 512 x 512 frame. "
+                "Higher values (e.g. 2.0, about 9 times) keep only the surer spots. "
+                "Values used with versions before 1.6.4 do not mean the same and have to be set "
+                "again. Check the result with Preview."
             ),
         },
         {
@@ -3854,9 +4004,31 @@ class FreeTraceGUI(QMainWindow):
                          "position", "sub-pixel", "precision"],
             "question": "How does localization work?",
             "answer": (
-                "FreeTrace detects bright spots in each frame using intensity thresholding, "
-                "then fits a 2D Gaussian function to each spot to determine its sub-pixel "
-                "position."
+                "FreeTrace slides a small window, whose size is set from the PSF width, over each "
+                "frame. At each pixel it computes the height of the Gaussian PSF that best matches "
+                "the window and compares it with the noise of the image, which is measured from the "
+                "image itself. A pixel that passes the detection threshold and is the highest of its "
+                "neighbourhood is a detected spot. Each detected spot is then fitted with a 2D "
+                "Gaussian on a flat background, which gives its sub-pixel position, its width, "
+                "its amplitude and the background."
+            ),
+        },
+        {
+            "keywords": ["interferometric", "interferometry", "iscat", "negative values",
+                         "negative", "dark spot", "dark spots", "bright and dark",
+                         "contrast", "sign", "cyan"],
+            "question": "What happens with an interferometric video (bright and dark spots)?",
+            "answer": (
+                "A video that holds negative values is taken as an interferometric video: its "
+                "spots can be brighter or darker than the background. Nothing has to be set. "
+                "The localization then runs twice, on the frames as they are (bright spots) and "
+                "on the frames with their sign flipped (dark spots), so it takes about twice the "
+                "time. A spot that is seen only because of something of the other sign beside it "
+                "is taken out afterwards, and the log says how many were. In the _loc.csv file a "
+                "dark spot has a negative amplitude ('amp'); 'intensity' is the fitted peak "
+                "(background + amplitude). The tracking is the same as for any video, and the "
+                "_traces.csv file gets one more column, 'intensity', the fitted peak of each "
+                "point. In the Preview a bright spot is marked in red and a dark spot in cyan."
             ),
         },
         {
@@ -3928,10 +4100,13 @@ class FreeTraceGUI(QMainWindow):
                          "before running", "check parameters", "sample frames"],
             "question": "What does the Preview button do?",
             "answer": (
-                "Preview runs localization on 50 frames from the middle of your video "
-                "using CPU only. It shows detected spots overlaid on the frames so you "
-                "can verify that your window size and threshold settings are appropriate "
-                "before running the full analysis."
+                "Preview runs localization on 50 frames from the middle of your video. "
+                "It marks each detected spot with a red cross on the frames "
+                "(the centre of the cross is left open, so that the spot stays visible), so you "
+                "can verify that your PSF width and threshold settings are appropriate "
+                "before running the full analysis. In an interferometric video a dark spot is "
+                "marked with a cyan cross. The label under the picture gives the number of the "
+                "shown frame in the video."
             ),
         },
         {
@@ -8391,20 +8566,31 @@ not here.</p>
         basic_grid = QGridLayout()
         basic_grid.setColumnStretch(1, 1)
 
-        basic_grid.addWidget(QLabel("Window size:"), 0, 0)
-        self._window_size = QSpinBox()
-        self._window_size.setRange(3, 21)
-        self._window_size.setSingleStep(2)
-        self._window_size.setValue(7)
-        self._window_size.setToolTip("Sliding window size for particle localisation (odd number).")
-        basic_grid.addWidget(self._window_size, 0, 1)
+        basic_grid.addWidget(QLabel("PSF width (σ, px):"), 0, 0)
+        self._psf_sigma = QDoubleSpinBox()
+        self._psf_sigma.setDecimals(1)
+        self._psf_sigma.setRange(0.5, 3.0)
+        self._psf_sigma.setSingleStep(0.5)
+        self._psf_sigma.setValue(1.0)
+        self._psf_sigma.lineEdit().setReadOnly(True)  # values are chosen with the arrows: 0.5, 1.0, 1.5, ...
+        self._psf_sigma.setToolTip(
+            "Width of the PSF: standard deviation (1 sigma) of a spot, in pixels.\n"
+            "The sliding window for particle localisation is set from it so that it contains the PSF:\n"
+            "2 x ceil(3 x sigma) + 1 pixels (7 for 1.0, 11 for 1.5, 13 for 2.0).")
+        basic_grid.addWidget(self._psf_sigma, 0, 1)
 
         basic_grid.addWidget(QLabel("Detection threshold:"), 1, 0)
         self._threshold = QDoubleSpinBox()
         self._threshold.setRange(0.1, 10.0)
         self._threshold.setSingleStep(0.1)
         self._threshold.setValue(1.0)
-        self._threshold.setToolTip("Signal-to-noise threshold for particle detection.")
+        self._threshold.setToolTip(
+            "Detection threshold: how far above the noise of the image a spot must be.\n"
+            "1.0: the fitted height of the spot is about 6 times its uncertainty\n"
+            "(a peak of 4 to 5 times the pixel noise for PSF width 1.0, about 2 times for 2.0).\n"
+            "Lower values find more spots, less sure ones included; around 0.5 noise starts to pass.\n"
+            "Higher values keep only the surer ones. Check with Preview.\n"
+            "Values used with versions before 1.6.4 do not mean the same.")
         basic_grid.addWidget(self._threshold, 1, 1)
 
         basic_grid.addWidget(QLabel("Min trajectory length:"), 2, 0)
@@ -8544,7 +8730,7 @@ not here.</p>
         self._preview_info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         preview_layout.addWidget(self._preview_info_label)
 
-        self._preview_view = QGraphicsView()
+        self._preview_view = PreviewView()
         self._preview_scene = QGraphicsScene()
         self._preview_view.setScene(self._preview_scene)
         self._preview_view.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -8554,7 +8740,9 @@ not here.</p>
         slider_row = QHBoxLayout()
         self._preview_frame_label = QLabel("Frame: -")
         self._preview_frame_label.setStyleSheet("color:#ccc; font-size:11px;")
-        self._preview_frame_label.setMinimumWidth(80)
+        self._preview_frame_label.setMinimumWidth(130)
+        self._preview_first_frame = 1       # number, in the video, of the first preview frame
+        self._preview_total_frames = 0      # frames of the video
         slider_row.addWidget(self._preview_frame_label)
 
         self._preview_slider = QSlider(Qt.Orientation.Horizontal)
@@ -8670,7 +8858,7 @@ not here.</p>
         if batch:
             args.append("batch")
         args.extend([input_path, output_dir])
-        args.extend(["--window", str(self._window_size.value())])
+        args.extend(["--psf-sigma", str(self._psf_sigma.value())])
         args.extend(["--threshold", str(self._threshold.value())])
         args.extend(["--shift", "1"])
         args.extend(["--depth", str(self._graph_depth.value())])
@@ -8829,7 +9017,7 @@ not here.</p>
         self._preview_worker = PreviewWorker(
             binary=self._binary,
             video_path=input_path,
-            window_size=self._window_size.value(),
+            psf_sigma=self._psf_sigma.value(),
             threshold=self._threshold.value(),
             n_frames=50,
         )
@@ -8843,8 +9031,11 @@ not here.</p>
         self._preview_images = images
         self._preview_coords = coords_per_frame
         n = len(images)
+        self._preview_first_frame = getattr(self._preview_worker, "first_frame", 1)
+        self._preview_total_frames = getattr(self._preview_worker, "total_frames", n)
         self._preview_slider.setMaximum(n - 1)
         self._preview_slider.setValue(0)
+        self._preview_frame_label.setText(self._preview_frame_text(0))
         self._preview_info_label.setText(f"{n} frames loaded — use slider to browse")
         self._show_preview_frame(0)
 
@@ -8854,14 +9045,51 @@ not here.</p>
             self._tabs.setCurrentIndex(2)  # switch to Preview tab
         else:
             self._append_log(f"✗ {message}")
+            QMessageBox.warning(self, "Preview", message)
+
+    def _preview_frame_text(self, frame_idx):
+        """The label under the Preview: the number of the shown frame in the video (the first frame is frame 1)."""
+        if self._preview_images is None:
+            return "Frame: -"
+        return f"Frame: {self._preview_first_frame + frame_idx} of {self._preview_total_frames}"
 
     def _on_preview_frame_changed(self, frame_idx):
-        self._preview_frame_label.setText(f"Frame: {frame_idx}")
+        self._preview_frame_label.setText(self._preview_frame_text(frame_idx))
         if self._preview_images is not None:
             self._show_preview_frame(frame_idx)
 
+    # A localization is marked in the Preview with a cross whose centre is left open, so that the spot stays
+    # visible: red for a bright spot, cyan for a dark spot (interferometric videos). Sizes in screen pixels: the four
+    # arms run from INNER to OUTER from the centre of the cross.
+    _PREVIEW_CROSS_INNER = 3.0
+    _PREVIEW_CROSS_OUTER = 9.0
+    _PREVIEW_CROSS_WIDTH = 1.5      # a thinner line fades where it falls between two screen pixels
+    _PREVIEW_BRIGHT_COLOUR = (255, 0, 0)        # red
+    _PREVIEW_DARK_COLOUR = (0, 255, 255)        # cyan
+
+    def _add_preview_crosses(self, coords):
+        """Mark the localizations (y, x[, dark]) of the shown preview frame with crosses: red, or cyan when dark."""
+        cross = QPainterPath()
+        inner, outer = self._PREVIEW_CROSS_INNER, self._PREVIEW_CROSS_OUTER
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            cross.moveTo(dx * inner, dy * inner)
+            cross.lineTo(dx * outer, dy * outer)
+        pens = []
+        for colour in (self._PREVIEW_BRIGHT_COLOUR, self._PREVIEW_DARK_COLOUR):
+            pen = QPen(QColor(*colour), self._PREVIEW_CROSS_WIDTH)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            pens.append(pen)
+        for coord in coords:
+            y, x = float(coord[0]), float(coord[1])
+            dark = len(coord) > 2 and bool(coord[2])
+            item = self._preview_scene.addPath(cross, pens[1] if dark else pens[0])
+            # the cross keeps its size on the screen, whatever the size of the frame
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            # a position is counted from the centre of pixel (0, 0); in the scene that pixel covers 0 to 1
+            item.setPos(x + 0.5, y + 0.5)
+
     def _show_preview_frame(self, frame_idx):
-        """Render a single preview frame with red localization dots."""
+        """Render a single preview frame with its localizations marked by crosses (red: bright, cyan: dark)."""
         if self._preview_images is None or frame_idx >= len(self._preview_images):
             return
 
@@ -8876,22 +9104,11 @@ not here.</p>
         self._preview_scene.setSceneRect(0, 0, w, h)
         self._preview_scene.addPixmap(pixmap)
 
-        # Draw localization dots
+        # Mark the localizations
         if self._preview_coords and frame_idx in self._preview_coords:
-            coords = self._preview_coords[frame_idx]
-            red_pen = QPen(Qt.PenStyle.NoPen)
-            red_brush = QBrush(QColor(255, 50, 50, 200))
-            dot_r = max(1.5, min(w, h) / 200)
-            for y, x in coords:
-                self._preview_scene.addEllipse(
-                    x - dot_r, y - dot_r, dot_r * 2, dot_r * 2,
-                    red_pen, red_brush,
-                )
+            self._add_preview_crosses(self._preview_coords[frame_idx])
 
-        self._preview_view.fitInView(
-            self._preview_scene.sceneRect(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-        )
+        self._preview_view.fit_picture()
     # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
 
     # ------------------------------------------------------------------

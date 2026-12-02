@@ -1,4 +1,6 @@
 #include "localization.h" // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
+#include "psf_fit.h"
+#include "noise_map.h"
 #include <cmath>
 #include <algorithm>
 #include <numeric>
@@ -8,18 +10,32 @@
 #include <cassert>
 #include <random>
 #include <iomanip>
+#include <cerrno>
+#include <cstdio>   // std::remove
 #include <cstdlib>
 #include <cstring>
 #include <cstddef> // std::ptrdiff_t
+#include <limits>
 #include <map>
+#include <utility>
 #include <filesystem>
-#ifdef _WIN32 // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
+#include <system_error>
+#include <sys/stat.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 #else
 #include <sys/sysinfo.h>
-#endif // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
+#endif
+#include <new>
+#if defined(__GLIBC__)
+#include <malloc.h>     // malloc_trim
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -38,24 +54,134 @@
 // Global GPU flag — set once at startup in run()
 static bool USE_GPU = false; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-12 20:50
 
-// Get available system RAM in GB // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
-static int get_available_ram_gb() {
+// ============================================================
+// Memory checks
+// ============================================================
+// FreeTrace reads the whole video into the RAM and then works on a few frames at a time (a batch). The sliding
+// windows of a batch are the largest thing it builds. The functions below say how much RAM is free and give the
+// messages used when it is not enough.
+
+static const double MEMORY_SAFETY = 0.7;        // share of the free memory that FreeTrace lets itself use
+static const double MEMORY_READ_SAFETY = 0.9;   // ... and for reading the video, whose size is known exactly
+// What the localization costs in the RAM besides the video, measured over long runs with frames of 512 to 2048 px,
+// windows of 7 to 19 px and 1 to 43 frames per step (FreeTrace_comparison/update4_robust/model_cpp.py):
+//   one frame of a step: its sliding windows once (pixels x window area x 4 bytes) + 94 to 104 bytes per pixel
+//   the run itself:      48 to 80 bytes per pixel of one frame
+// The numbers below are a little above the measured ones; MEMORY_SAFETY comes on top.
+static const double MEMORY_WINDOW_COPIES = 1.0;
+static const double MEMORY_FRAME_BYTES_PER_PIXEL = 110.0;
+static const double MEMORY_FIXED_BYTES_PER_PIXEL = 90.0;
+static const double MEMORY_FIXED_BYTES = 32.0 * 1024.0 * 1024.0;
+static const double MEMORY_DENSITY_BYTES_PER_PIXEL = 8.5;   // the density image: its values and the copy used for the quantile
+
+// With the C library of Linux, memory that the program frees is not given back to the system: it stays in one pool
+// per thread, and over the steps of a long video these pools add up to several times what one step needs (measured:
+// 1.2 GB instead of 0.3 GB for 240 frames of 1024 x 1024 at one frame per step). Two settings keep the memory of the
+// program at what a step needs: large blocks are taken from the system one by one and given back as soon as they
+// are freed (the library otherwise raises this size limit to 32 MB while the program runs), and what the pools hold
+// of smaller blocks is given back after every step.
+static void keep_large_blocks_out_of_the_pools() {
+#if defined(__GLIBC__)
+    mallopt(M_MMAP_THRESHOLD, 8 * 1024 * 1024);
+#endif
+}
+
+static void release_freed_memory() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+// A size given in megabytes in the environment (used to try FreeTrace with less memory than the machine has).
+static bool memory_from_environment(const char* name, double& bytes) {
+    const char* value = std::getenv(name);
+    if (!value || !*value) return false;
+    char* end = nullptr;
+    const double mb = std::strtod(value, &end);
+    if (end == value || !(mb >= 0.0)) return false;
+    bytes = mb * 1024.0 * 1024.0;
+    return true;
+}
+
+// RAM that a program can still take, in bytes; 0 when it cannot be read.
+static double available_ram_bytes() {
+    double forced = 0.0;
+    if (memory_from_environment("FREETRACE_AVAILABLE_RAM_MB", forced)) return forced;
 #ifdef _WIN32
     MEMORYSTATUSEX memInfo;
     memInfo.dwLength = sizeof(MEMORYSTATUSEX);
-    GlobalMemoryStatusEx(&memInfo);
-    return static_cast<int>(memInfo.ullAvailPhys / (1024ULL * 1024 * 1024));
+    if (!GlobalMemoryStatusEx(&memInfo)) return 0.0;
+    return static_cast<double>(memInfo.ullAvailPhys);
 #elif defined(__APPLE__)
-    int64_t phys_mem = 0;
-    size_t len = sizeof(phys_mem);
-    sysctlbyname("hw.memsize", &phys_mem, &len, nullptr, 0);
-    return static_cast<int>(phys_mem / (1024LL * 1024 * 1024));
+    mach_port_t host = mach_host_self();
+    vm_size_t page_size = 0;
+    vm_statistics64_data_t vm_stats;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_page_size(host, &page_size) != KERN_SUCCESS) return 0.0;
+    if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm_stats), &count) != KERN_SUCCESS) return 0.0;
+    return (static_cast<double>(vm_stats.free_count) + static_cast<double>(vm_stats.inactive_count)) * static_cast<double>(page_size);
 #else
+    std::ifstream meminfo("/proc/meminfo");
+    std::string line;
+    while (std::getline(meminfo, line)) {
+        if (line.compare(0, 13, "MemAvailable:") == 0) {
+            const double kb = std::strtod(line.c_str() + 13, nullptr);
+            if (kb > 0.0) return kb * 1024.0;
+        }
+    }
     struct sysinfo si;
-    sysinfo(&si);
-    return static_cast<int>((static_cast<uint64_t>(si.freeram) * si.mem_unit) / (1024ULL * 1024 * 1024));
+    if (sysinfo(&si) != 0) return 0.0;
+    return (static_cast<double>(si.freeram) + static_cast<double>(si.bufferram)) * static_cast<double>(si.mem_unit);
 #endif
-} // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
+}
+
+// A size in bytes as text: in GB, in MB below 1 GB.
+static std::string size_text(double bytes, int decimals = 1) {
+    std::ostringstream text;
+    const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
+    if (gb >= 0.95) text << std::fixed << std::setprecision(decimals) << gb << " GB";
+    else text << std::fixed << std::setprecision(decimals - 1) << bytes / (1024.0 * 1024.0) << " MB";
+    return text.str();
+}
+
+// Two sizes that are compared in one sentence must not print as the same number: more digits are given when they would.
+static std::pair<std::string, std::string> two_sizes(double a, double b) {
+    int decimals = 1;
+    while (decimals < 4 && size_text(a, decimals) == size_text(b, decimals)) ++decimals;
+    return {size_text(a, decimals), size_text(b, decimals)};
+}
+
+static std::string need_and_free(double need, double free_ram) {
+    const auto text = two_sizes(need, free_ram);
+    return text.first + " of free memory, and " + text.second + " are free";
+}
+
+// A video that holds a value that is not a number (NaN) or an infinite one cannot be scaled: the run would end as a
+// success with nothing, or with nan columns, in its file. The Python version refuses such a video with this sentence.
+static void say_not_only_numbers() {
+    std::cerr << "ERROR: This video holds values that are not numbers (NaN or infinity): FreeTrace cannot localize in it. "
+                 "Replace these values in the video first." << std::endl;
+}
+
+// The whole video is read into the RAM as 4 bytes per pixel. False, with the reason on the error stream, when it
+// cannot fit, or when it holds more pixels than this program can number.
+static bool video_fits_in_memory(int nb_frames, int height, int width) {
+    const double pixels = static_cast<double>(nb_frames) * static_cast<double>(height) * static_cast<double>(width);
+    if (pixels > static_cast<double>(std::numeric_limits<int>::max())) {
+        std::cerr << "ERROR: this video is too large to read: " << nb_frames << " frames of " << height << " x " << width
+                  << " pixels are more than 2147483647 pixels in all. Use a shorter or cropped video." << std::endl;
+        return false;
+    }
+    const double need = pixels * sizeof(float) / MEMORY_READ_SAFETY;
+    const double free_ram = available_ram_bytes();
+    if (free_ram > 0.0 && need > free_ram) {
+        std::cerr << "ERROR: Not enough memory (RAM) to read this video: " << nb_frames << " frames of " << height << " x " << width
+                  << " pixels need about " << need_and_free(need, free_ram)
+                  << ". Close other programs, or use a shorter or cropped video." << std::endl;
+        return false;
+    }
+    return true;
+}
 
 namespace freetrace {
 
@@ -63,18 +189,25 @@ namespace freetrace {
 // Image I/O
 // ============================================================
 
+// The readers below take one more argument than the public ones: with shape_only, they stop once the number of
+// frames and the frame size are known, and read no pixel.
 #ifdef USE_OPENCV
-std::vector<float> read_tiff(const std::string& path, int& nb_frames, int& height, int& width,
-                              NormalizationParams* params) {
-    (void)params;  // OpenCV path uses different normalisation; params not filled // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
+static std::vector<float> read_tiff_file(const std::string& path, int& nb_frames, int& height, int& width,
+                                         NormalizationParams* params, bool shape_only) {
+    (void)params;  // OpenCV path uses different normalisation; params not filled
     std::vector<cv::Mat> pages;
     cv::imreadmulti(path, pages, cv::IMREAD_UNCHANGED);
     nb_frames = static_cast<int>(pages.size());
-    if (nb_frames == 0) return {};
+    if (nb_frames == 0) { height = width = 0; return {}; }
     height = pages[0].rows;
     width = pages[0].cols;
+    if (shape_only) return {};
+    if (!video_fits_in_memory(nb_frames, height, width)) {
+        nb_frames = height = width = 0;
+        return {};
+    }
 
-    std::vector<float> data(nb_frames * height * width);
+    std::vector<float> data(static_cast<size_t>(nb_frames) * height * width);
     float global_max = 0.0f;
     for (int n = 0; n < nb_frames; ++n) {
         cv::Mat f;
@@ -82,7 +215,7 @@ std::vector<float> read_tiff(const std::string& path, int& nb_frames, int& heigh
         for (int r = 0; r < height; ++r)
             for (int c = 0; c < width; ++c) {
                 float v = f.at<float>(r, c);
-                data[n * height * width + r * width + c] = v;
+                data[(static_cast<size_t>(n) * height + r) * width + c] = v;
                 global_max = std::max(global_max, v);
             }
     }
@@ -91,8 +224,8 @@ std::vector<float> read_tiff(const std::string& path, int& nb_frames, int& heigh
     return data;
 }
 #elif defined(USE_LIBTIFF) // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-std::vector<float> read_tiff(const std::string& path, int& nb_frames, int& height, int& width, // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
-                              NormalizationParams* params) {
+static std::vector<float> read_tiff_file(const std::string& path, int& nb_frames, int& height, int& width,
+                                         NormalizationParams* params, bool shape_only) {
     // Suppress libtiff warnings (e.g., TIFFReadDirectory: unknown field tags)
     TIFFSetWarningHandler(nullptr);
     TIFF* tif = TIFFOpen(path.c_str(), "r");
@@ -109,22 +242,63 @@ std::vector<float> read_tiff(const std::string& path, int& nb_frames, int& heigh
     TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
     width = static_cast<int>(w);
     height = static_cast<int>(h);
+    if (shape_only) {
+        TIFFClose(tif);
+        return {};
+    }
 
     uint16_t bits_per_sample = 8, sample_format = SAMPLEFORMAT_UINT;
     TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bits_per_sample);
     TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLEFORMAT, &sample_format);
 
-    std::vector<float> data(nb_frames * height * width);
+    if (TIFFIsTiled(tif)) {
+        // (the rows of such a file cannot be read one by one; it used to be read as frames of zeros)
+        std::cerr << "ERROR: this TIFF file is stored in tiles, which this version of FreeTrace cannot read. "
+                     "Save the video again without tiles (as an ordinary TIFF stored in strips)." << std::endl;
+        TIFFClose(tif);
+        nb_frames = height = width = 0;
+        return {};
+    }
+    if (!video_fits_in_memory(nb_frames, height, width)) {
+        TIFFClose(tif);
+        nb_frames = height = width = 0;
+        return {};
+    }
+    std::vector<float> data(static_cast<size_t>(nb_frames) * height * width);
 
+    // A frame that cannot be read is not passed over: its rows would keep the values of another frame, and the run
+    // would end as a success with wrong localizations in it.
+    auto read_failed = [&](int frame, const char* why) {
+        std::cerr << "ERROR: frame " << (frame + 1) << " of " << nb_frames << " of the TIFF file could not be read (" << why
+                  << "). The file may be damaged or of a kind that FreeTrace does not read, or the memory ran out while it was read."
+                  << std::endl;
+        TIFFClose(tif);
+        nb_frames = height = width = 0;
+        return std::vector<float>();
+    };
+    bool negative_met = false;         // a raw value below 0, in its own kind of number
     for (int n = 0; n < nb_frames; ++n) {
-        TIFFSetDirectory(tif, n);
-        std::vector<uint8_t> buf(TIFFScanlineSize(tif));
+        if (!TIFFSetDirectory(tif, n)) return read_failed(n, "its header");
+        uint32_t page_w = 0, page_h = 0;
+        uint16_t page_bits = 8, page_format = SAMPLEFORMAT_UINT;
+        TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &page_w);
+        TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &page_h);
+        TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &page_bits);
+        TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLEFORMAT, &page_format);
+        const tmsize_t line_bytes = TIFFScanlineSize(tif);
+        if (page_w != w || page_h != h || page_bits != bits_per_sample || page_format != sample_format
+            || line_bytes < static_cast<tmsize_t>(width) * static_cast<tmsize_t>(bits_per_sample / 8))
+            return read_failed(n, "it has another size or another kind of values than the first frame");
+        std::vector<uint8_t> buf(line_bytes);
         for (int r = 0; r < height; ++r) {
-            TIFFReadScanline(tif, buf.data(), r);
+            if (TIFFReadScanline(tif, buf.data(), r) < 0) return read_failed(n, "its pixels");
             for (int c = 0; c < width; ++c) {
                 float v = 0.0f;
                 if (bits_per_sample == 8) {
-                    v = static_cast<float>(buf[c]);
+                    if (sample_format == SAMPLEFORMAT_INT)          // signed integers (they used to be read as unsigned)
+                        v = static_cast<float>(static_cast<int8_t>(buf[c]));
+                    else
+                        v = static_cast<float>(buf[c]);
                 } else if (bits_per_sample == 16) {
                     if (sample_format == SAMPLEFORMAT_UINT)
                         v = static_cast<float>(reinterpret_cast<uint16_t*>(buf.data())[c]);
@@ -133,14 +307,21 @@ std::vector<float> read_tiff(const std::string& path, int& nb_frames, int& heigh
                 } else if (bits_per_sample == 32) {
                     if (sample_format == SAMPLEFORMAT_IEEEFP)
                         v = reinterpret_cast<float*>(buf.data())[c];
+                    else if (sample_format == SAMPLEFORMAT_INT)     // signed integers (they used to be read as unsigned)
+                        v = static_cast<float>(reinterpret_cast<int32_t*>(buf.data())[c]);
                     else
                         v = static_cast<float>(reinterpret_cast<uint32_t*>(buf.data())[c]);
-                } else if (bits_per_sample == 64) { // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16 18:15
-                    if (sample_format == SAMPLEFORMAT_IEEEFP)
-                        v = static_cast<float>(reinterpret_cast<double*>(buf.data())[c]);
+                } else if (bits_per_sample == 64) {
+                    if (sample_format == SAMPLEFORMAT_IEEEFP) {
+                        const double raw = reinterpret_cast<double*>(buf.data())[c];
+                        if (raw < 0.0) negative_met = true;
+                        v = static_cast<float>(raw);
+                    } else if (sample_format == SAMPLEFORMAT_INT)
+                        v = static_cast<float>(reinterpret_cast<int64_t*>(buf.data())[c]);
                     else
                         v = static_cast<float>(reinterpret_cast<uint64_t*>(buf.data())[c]);
-                } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16 18:15
+                }
+                if (v < 0.0f) negative_met = true;
                 data[n * height * width + r * width + c] = v;
             }
         }
@@ -151,9 +332,16 @@ std::vector<float> read_tiff(const std::string& path, int& nb_frames, int& heigh
     // Step 1: global (img - s_min) / (s_max - s_min)
     int total = nb_frames * height * width;
     float s_min = data[0], s_max = data[0];
+    bool only_numbers = std::isfinite(data[0]);
     for (int i = 1; i < total; ++i) {
         s_min = std::min(s_min, data[i]);
         s_max = std::max(s_max, data[i]);
+        only_numbers = only_numbers && std::isfinite(data[i]);
+    }
+    if (!only_numbers) {
+        say_not_only_numbers();
+        nb_frames = height = width = 0;
+        return {};
     }
     float range = s_max - s_min;
     if (range > 0.0f)
@@ -164,6 +352,7 @@ std::vector<float> read_tiff(const std::string& path, int& nb_frames, int& heigh
     // After step 1 each frame's max is fmax_post_global = (fmax_raw - s_min)/range.
     if (params) {
         params->s_min = s_min;
+        params->has_negative = negative_met || s_min < 0.0f;
         params->frame_max_raw.resize(nb_frames);
     }
 
@@ -184,14 +373,19 @@ std::vector<float> read_tiff(const std::string& path, int& nb_frames, int& heigh
     return data;
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
 #else
-std::vector<float> read_tiff(const std::string& path, int& nb_frames, int& height, int& width,
-                              NormalizationParams* params) {
-    (void)params; // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
+static std::vector<float> read_tiff_file(const std::string& path, int& nb_frames, int& height, int& width,
+                                         NormalizationParams* params, bool shape_only) {
+    (void)path; (void)params; (void)shape_only;
     std::cerr << "TIFF reading requires OpenCV (-DUSE_OPENCV) or libtiff (-DUSE_LIBTIFF)." << std::endl;
     nb_frames = height = width = 0;
     return {};
 }
 #endif
+
+std::vector<float> read_tiff(const std::string& path, int& nb_frames, int& height, int& width,
+                              NormalizationParams* params) {
+    return read_tiff_file(path, nb_frames, height, width, params, false);
+}
 
 // ============================================================ // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
 // ND2 reader (Nikon proprietary chunk-based binary format)
@@ -243,8 +437,8 @@ static std::vector<uint8_t> nd2_read_chunk_data(std::ifstream& file, uint64_t of
     return file.good() ? data : std::vector<uint8_t>{};
 }
 
-std::vector<float> read_nd2(const std::string& path, int& nb_frames, int& height, int& width, // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
-                              NormalizationParams* params) {
+static std::vector<float> read_nd2_file(const std::string& path, int& nb_frames, int& height, int& width,
+                                        NormalizationParams* params, bool shape_only) {
     nb_frames = height = width = 0;
 
     std::ifstream file(path, std::ios::binary);
@@ -386,12 +580,17 @@ std::vector<float> read_nd2(const std::string& path, int& nb_frames, int& height
         std::cerr << "ND2 file has 0 frames: " << path << std::endl;
         return {};
     }
+    if (shape_only) return {};
 
     // Step 6: Read image data from ImageDataSeq|N! chunks
     size_t bytes_per_pixel = ui_bpc / 8;
     size_t pixels_per_frame = static_cast<size_t>(ui_width) * ui_height;
     size_t channel_count = ui_comp > 0 ? ui_comp : 1;
 
+    if (!video_fits_in_memory(nb_frames, height, width)) {
+        nb_frames = height = width = 0;
+        return {};
+    }
     std::vector<float> data(static_cast<size_t>(nb_frames) * height * width);
 
     for (int n = 0; n < nb_frames; ++n) {
@@ -448,9 +647,16 @@ std::vector<float> read_nd2(const std::string& path, int& nb_frames, int& height
     // Normalization matching Python read_tif
     int total = nb_frames * height * width;
     float s_min = data[0], s_max = data[0];
+    bool only_numbers = std::isfinite(data[0]);
     for (int i = 1; i < total; ++i) {
         s_min = std::min(s_min, data[i]);
         s_max = std::max(s_max, data[i]);
+        only_numbers = only_numbers && std::isfinite(data[i]);
+    }
+    if (!only_numbers) {
+        say_not_only_numbers();
+        nb_frames = height = width = 0;
+        return {};
     }
     float range = s_max - s_min;
     if (range > 0.0f)
@@ -476,7 +682,12 @@ std::vector<float> read_nd2(const std::string& path, int& nb_frames, int& height
     }
 
     return data;
-} // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+}
+
+std::vector<float> read_nd2(const std::string& path, int& nb_frames, int& height, int& width,
+                              NormalizationParams* params) {
+    return read_nd2_file(path, nb_frames, height, width, params, false);
+}
 
 // ============================================================
 // Unified image reader — dispatches by file extension
@@ -503,41 +714,158 @@ std::vector<float> read_image(const std::string& path, int& nb_frames, int& heig
         nb_frames = height = width = 0;
         return {};
     }
-} // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+}
+
+int video_negative_values(const std::string& path) {
+    // Used when a video is tracked without having been localized in the same run (track mode): the pixels are
+    // looked at frame by frame, without holding the video in the memory, until a negative value is met.
+    std::string ext = get_extension(path);
+    if (ext != ".tif" && ext != ".tiff") return -1;
+#ifdef USE_LIBTIFF
+    TIFFSetWarningHandler(nullptr);
+    TIFF* tif = TIFFOpen(path.c_str(), "r");
+    if (!tif) return -1;
+    int answer = 0;
+    do {
+        uint32_t w = 0, h = 0;
+        uint16_t bits = 8, format = SAMPLEFORMAT_UINT;
+        TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
+        TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+        TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bits);
+        TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLEFORMAT, &format);
+        // the kinds of values that read_tiff_file() reads as numbers that can be negative
+        const bool can_be_negative = (bits == 8 && format == SAMPLEFORMAT_INT) || (bits == 16 && format != SAMPLEFORMAT_UINT)
+                                     || ((bits == 32 || bits == 64) && (format == SAMPLEFORMAT_INT || format == SAMPLEFORMAT_IEEEFP));
+        if (!can_be_negative) break;       // the frames of a video are all of one kind (read_tiff_file() refuses the others)
+        if (TIFFIsTiled(tif)) { answer = -1; break; }
+        const tmsize_t line_bytes = TIFFScanlineSize(tif);
+        if (line_bytes < static_cast<tmsize_t>(w) * static_cast<tmsize_t>(bits / 8)) { answer = -1; break; }
+        std::vector<uint8_t> buf(line_bytes);
+        for (uint32_t r = 0; r < h && answer == 0; ++r) {
+            if (TIFFReadScanline(tif, buf.data(), r) < 0) { answer = -1; break; }
+            for (uint32_t c = 0; c < w; ++c) {
+                double v = 0.0;
+                if (bits == 8) v = static_cast<int8_t>(buf[c]);
+                else if (bits == 16) v = reinterpret_cast<int16_t*>(buf.data())[c];
+                else if (bits == 32) v = (format == SAMPLEFORMAT_IEEEFP) ? static_cast<double>(reinterpret_cast<float*>(buf.data())[c])
+                                                                           : static_cast<double>(reinterpret_cast<int32_t*>(buf.data())[c]);
+                else if (bits == 64) v = (format == SAMPLEFORMAT_IEEEFP) ? reinterpret_cast<double*>(buf.data())[c]
+                                                                           : static_cast<double>(reinterpret_cast<int64_t*>(buf.data())[c]);
+                if (v < 0.0) { answer = 1; break; }              // the raw value, as read_tiff_file() looks at it
+            }
+        }
+    } while (answer == 0 && TIFFReadDirectory(tif));
+    TIFFClose(tif);
+    return answer;
+#else
+    return -1;
+#endif
+}
+
+bool read_image_shape(const std::string& path, int& nb_frames, int& height, int& width) {
+    nb_frames = height = width = 0;
+    std::string ext = get_extension(path);
+    if (ext == ".nd2") {
+        read_nd2_file(path, nb_frames, height, width, nullptr, true);
+    } else if (ext == ".tif" || ext == ".tiff") {
+        read_tiff_file(path, nb_frames, height, width, nullptr, true);
+    } else {
+        std::cerr << "Unsupported file format: " << ext << std::endl;
+        std::cerr << "Supported formats: .tif, .tiff, .nd2" << std::endl;
+    }
+    if (nb_frames > 0 && height > 0 && width > 0) return true;
+    nb_frames = height = width = 0;
+    return false;
+}
 
 // ============================================================
 // CSV output
 // ============================================================
 
+// Opens a result file for writing. When the memory runs out inside the opening itself, the file may already have been
+// created (or emptied): an empty file is then taken away again before the error goes on, so that no empty result
+// file is left. (A file of an earlier run that the opening has not touched yet is not empty, and stays.)
+static void open_result_file(std::ofstream& stream, const std::string& path) {
+    try {
+        stream.open(path);
+    } catch (const std::bad_alloc&) {
+        // (the size is read with stat(): it asks for no memory, which is what has just run out)
+        try { stream.close(); } catch (...) {}
+#ifdef _WIN32
+        struct _stat file_info;
+        if (_stat(path.c_str(), &file_info) == 0 && file_info.st_size == 0) std::remove(path.c_str());
+#else
+        struct stat file_info;
+        if (stat(path.c_str(), &file_info) == 0 && file_info.st_size == 0) std::remove(path.c_str());
+#endif
+        throw;
+    }
+}
+
 bool write_localization_csv( // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
     const std::string& output_path,
     const LocalizationResult& result,
-    int frame_offset
+    int frame_offset,
+    const NormalizationParams* params
 ) {
     std::string filepath = output_path + "_loc.csv";
-    std::ofstream ofs(filepath);
+    errno = 0;
+    std::ofstream ofs;
+    open_result_file(ofs, filepath);
     if (!ofs.is_open()) {
-        std::cerr << "ERROR: Cannot write localization file '" << filepath << "'. "
-                  << "Please check that the output drive is accessible and you have write permission." << std::endl;
+        if (errno == ENOMEM)
+            std::cerr << "ERROR: Not enough memory (RAM) to write the localization file '" << filepath << "'." << std::endl;
+        else
+            std::cerr << "ERROR: Cannot write localization file '" << filepath << "'. "
+                      << "Please check that the output drive is accessible and you have write permission." << std::endl;
         return false;
     }
+    // From here on the file exists. If it cannot be written in full (the drive is full, the memory runs out), it is
+    // taken away again: a cut-short file must not stay.
+    struct Unfinished {
+        std::ofstream& stream;
+        const std::string& path;
+        bool done;
+        ~Unfinished() {
+            if (!done) {
+                stream.close();
+                std::remove(path.c_str());
+            }
+        }
+    } unfinished{ofs, filepath, false};
     ofs << std::setprecision(15);  // Match Python's full float precision output
+    // From the sub-pixel fit: intensity = A + B (the peak of the fitted spot), amp = A (amplitude of the Gaussian),
+    // bg_fit = B (background under the spot), noise_sd (standard deviation of the noise of the fit).
+    // With params they are written in camera units, as bg_median is: a level v of the normalised frame becomes
+    // v * (frame_max_raw[frame] - s_min) + s_min, an amplitude or a noise value v * (frame_max_raw[frame] - s_min).
     // bg_median = annulus median (raw ADU); bg_var = annulus pop. variance (ddof=0, ADU^2, mean-centred); // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
     // integrated_flux = sum(raw window) - n_pixels * bg_median (raw ADU, no capture correction)
-    ofs << "frame,x,y,z,xvar,yvar,rho,norm_cst,intensity,window_size,bg_median,bg_var,integrated_flux\n";
+    ofs << "frame,x,y,z,xvar,yvar,rho,intensity,window_size,bg_median,bg_var,integrated_flux,amp,bg_fit,noise_sd\n";
     const bool has_bg = !result.bg_stats.empty();
+    const bool have_norm_params = (params != nullptr) && (params->frame_max_raw.size() == result.coords.size());
+    if (params != nullptr && !have_norm_params)
+        std::cerr << "WARNING: the raw scale of the frames is not known (image reader without it): intensity, amp, "
+                  << "bg_fit and noise_sd are written in the units of the normalised frame, not in camera units."
+                  << std::endl;
     for (int frame = 0; frame < static_cast<int>(result.coords.size()); ++frame) {
+        double scale = 1.0, level = 0.0;
+        if (have_norm_params) {
+            const float frame_scale = params->frame_max_raw[frame] - params->s_min;   // as compute_background_stats
+            scale = frame_scale;
+            level = params->s_min;
+        }
         for (int p = 0; p < static_cast<int>(result.coords[frame].size()); ++p) {
             auto& pos = result.coords[frame][p];
             auto& info = result.infos[frame][p];
             auto& pdf = result.pdfs[frame][p];
             int ws = static_cast<int>(std::sqrt(static_cast<float>(pdf.size())));
-            float intensity = (pdf.size() > 0) ? pdf[pdf.size() / 2] : 0.0f;
+            const double amp = info[3], bg_fit = info[4], noise_sd = info[5];
+            const double intensity = (amp + bg_fit) * scale + level;
             // x/y swap as in Python version
             ofs << (frame + 1 + frame_offset) << ","
                 << pos[1] << "," << pos[0] << "," << pos[2] << ","
                 << info[0] << "," << info[1] << "," << info[2] << ","
-                << info[3] << "," << intensity << "," << ws;
+                << intensity << "," << ws;
             float bg_median = std::numeric_limits<float>::quiet_NaN();
             float bg_var = std::numeric_limits<float>::quiet_NaN();
             float flux = std::numeric_limits<float>::quiet_NaN();
@@ -548,7 +876,8 @@ bool write_localization_csv( // Modified by Claude (claude-opus-4-6, Anthropic A
                 bg_var = result.bg_stats[frame][p][1];
                 flux = result.bg_stats[frame][p][2];
             }
-            ofs << "," << bg_median << "," << bg_var << "," << flux << "\n";
+            ofs << "," << bg_median << "," << bg_var << "," << flux
+                << "," << amp * scale << "," << bg_fit * scale + level << "," << noise_sd * scale << "\n";
         }
     }
     ofs.flush();
@@ -557,8 +886,9 @@ bool write_localization_csv( // Modified by Claude (claude-opus-4-6, Anthropic A
                   << "The output drive may have run out of space or become inaccessible." << std::endl;
         return false;
     }
+    unfinished.done = true;
     return true;
-} // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
+}
 
 // ============================================================
 // Background estimation
@@ -706,6 +1036,22 @@ Image2D gauss_psf(int win_w, int win_h, float radius) {
             float dx = (c + 0.5f) - cx;
             float dy = (r + 0.5f) - cy;
             grid.at(r, c) = std::exp(-(dx * dx + dy * dy) / (2.0f * radius * radius)) / norm;
+        }
+    }
+    return grid;
+}
+
+Image2D gauss_psf_from_sigma(int win_w, int win_h, double psf_sigma) {
+    Image2D grid(win_h, win_w);
+    double cx = win_w / 2.0;
+    double cy = win_h / 2.0;
+    double norm = std::sqrt(M_PI) * psf_sigma;
+
+    for (int r = 0; r < win_h; ++r) {
+        for (int c = 0; c < win_w; ++c) {
+            double dx = (c + 0.5) - cx;
+            double dy = (r + 0.5) - cy;
+            grid.at(r, c) = static_cast<float>(std::exp(-(dx * dx + dy * dy) / (2.0 * psf_sigma * psf_sigma)) / norm);
         }
     }
     return grid;
@@ -875,97 +1221,76 @@ std::vector<float> bi_variate_normal_pdf(
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
 
 // ============================================================
-// Image regression (Guo + unpack + PDF construction) // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
+// Image regression: sub-pixel fit of the detected spots (psf_fit.cpp)
 // ============================================================
 
 RegressionResult image_regression(
     std::vector<float>& imgs,
     const std::vector<float>& bgs,
     int nb_imgs, int win_w, int win_h,
-    const float* p0, int repeat
+    const float* p0, int repeat,
+    double psf_sigma
 ) {
-    int win_area = win_w * win_h;
+    // bgs, p0 and repeat belonged to the fit used up to version 1.6.3. They are ignored, and kept so that calls
+    // written for it still compile.
+    (void)bgs; (void)p0; (void)repeat;
+    const int win_area = win_w * win_h;
     RegressionResult res;
+    res.pdfs.assign(nb_imgs, std::vector<float>(win_area, 0.0f));
+    res.xs.assign(nb_imgs, 0.0f);
+    res.ys.assign(nb_imgs, 0.0f);
+    res.x_vars.assign(nb_imgs, 0.0f);
+    res.y_vars.assign(nb_imgs, 0.0f);
+    res.amps.assign(nb_imgs, 0.0f);
+    res.rhos.assign(nb_imgs, 0.0f);
+    res.bgs_fit.assign(nb_imgs, 0.0f);
+    res.noise_sds.assign(nb_imgs, 0.0f);
+    if (nb_imgs <= 0) return res;
 
-    // Run Guo algorithm
-    auto coefs = guo_algorithm(imgs, bgs, p0, nb_imgs, win_w, win_h, repeat);
-
-    // Unpack coefficients
-    auto unpacked = unpack_coefs(coefs, win_w, win_h);
-
-    // Refit only the spots whose fit failed, with one more iteration (as in Python).
-    // Refitting every spot of the batch made the position of a spot depend on the other
-    // spots of its batch, hence on the batch size.
-    if (!unpacked.err_indices.empty()) {
-        const std::vector<int> refit_indices = unpacked.err_indices;
-        const int nb_refit = static_cast<int>(refit_indices.size());
-        // imgs was transformed in place by the first guo_algorithm call; the refit starts from
-        // those crops, as the whole-batch refit did.
-        std::vector<float> refit_imgs(static_cast<size_t>(nb_refit) * win_area);
-        std::vector<float> refit_bgs(static_cast<size_t>(nb_refit) * win_area);
-        for (int k = 0; k < nb_refit; ++k) {
-            const auto src = static_cast<std::ptrdiff_t>(refit_indices[k]) * win_area;
-            const auto dst = static_cast<std::ptrdiff_t>(k) * win_area;
-            std::copy_n(imgs.begin() + src, win_area, refit_imgs.begin() + dst);
-            std::copy_n(bgs.begin() + src, win_area, refit_bgs.begin() + dst);
-        }
-        auto refit_coefs = guo_algorithm(refit_imgs, refit_bgs, p0, nb_refit, win_w, win_h, repeat + 1);
-        auto refit = unpack_coefs(refit_coefs, win_w, win_h);
-        for (int k = 0; k < nb_refit; ++k) {
-            const int i = refit_indices[k];
-            unpacked.x_var[i] = refit.x_var[k];
-            unpacked.x_mu[i] = refit.x_mu[k];
-            unpacked.y_var[i] = refit.y_var[k];
-            unpacked.y_mu[i] = refit.y_mu[k];
-            unpacked.rho[i] = refit.rho[k];
-            unpacked.amp[i] = refit.amp[k];
-        }
-        // Spots that still fail after the refit
-        unpacked.err_indices.clear();
-        for (int e : refit.err_indices)
-            unpacked.err_indices.push_back(refit_indices[e]);
-    }
-
-    res.xs.resize(nb_imgs);
-    res.ys.resize(nb_imgs);
-    res.x_vars.resize(nb_imgs);
-    res.y_vars.resize(nb_imgs);
-    res.amps.resize(nb_imgs);
-    res.rhos.resize(nb_imgs);
-
-    for (int i = 0; i < nb_imgs; ++i) {
-        res.x_vars[i] = unpacked.x_var[i];
-        res.xs[i] = unpacked.x_mu[i];
-        res.y_vars[i] = unpacked.y_var[i];
-        res.ys[i] = unpacked.y_mu[i];
-        res.rhos[i] = unpacked.rho[i];
-        res.amps[i] = unpacked.amp[i];
-    }
-
-    // Build PDFs: amp * bivariate_normal(unnormalized) + bg
-    auto pdf_flat = bi_variate_normal_pdf(nb_imgs, win_w, win_h,
-                                           res.x_vars, res.y_vars, res.rhos, res.amps);
-
-    res.pdfs.resize(nb_imgs);
-    for (int n = 0; n < nb_imgs; ++n) {
-        res.pdfs[n].resize(win_area);
-        for (int p = 0; p < win_area; ++p) {
-            res.pdfs[n][p] = pdf_flat[n * win_area + p] + bgs[n * win_area + p];
+    // Without a PSF width: the width that goes with the window, as in Python ((window_size // 2) / 2).
+    const double sigma = psf_sigma > 0.0 ? psf_sigma : (win_w / 2) / 2.0;
+    // The spots are fitted in chunks, so that the model images in double precision of a batch with very many
+    // spots are not all held at once. The fit of a spot does not depend on the other spots.
+    const int chunk = 4096;
+    std::vector<PsfFit> fits(std::min(nb_imgs, chunk));
+    std::vector<double> model(fits.size() * static_cast<size_t>(win_area));
+    for (int first = 0; first < nb_imgs; first += chunk) {
+        const int count = std::min(chunk, nb_imgs - first);
+        const float* windows = imgs.data() + static_cast<size_t>(first) * win_area;
+        const bool fitted = (win_w == win_h) && fit_spots(windows, count, win_w, sigma, fits.data(), model.data());
+        if (!fitted && first == 0)
+            std::cerr << "ERROR: the sub-pixel fit cannot use a window of " << win_w << " x " << win_h
+                      << " pixels with a PSF width of " << sigma << " (the window must be square, odd and at most"
+                      << " 1001 pixels wide): no spot is localized." << std::endl;
+        for (int k = 0; k < count; ++k) {
+            const int i = first + k;
+            const PsfFit& fit = fits[k];
+            if (!fitted || fit.rejected) {
+                // A spot without a credible fit is marked with -100, as before: the caller drops it.
+                res.x_vars[i] = -100.0f;
+                res.y_vars[i] = -100.0f;
+                continue;
+            }
+            res.xs[i] = static_cast<float>(fit.x);
+            res.ys[i] = static_cast<float>(fit.y);
+            res.x_vars[i] = static_cast<float>(fit.x_var);
+            res.y_vars[i] = static_cast<float>(fit.y_var);
+            res.rhos[i] = static_cast<float>(fit.rho);
+            res.amps[i] = static_cast<float>(fit.amp);
+            res.bgs_fit[i] = static_cast<float>(fit.bg);
+            res.noise_sds[i] = static_cast<float>(fit.noise_sd);
+            const double* spot_model = model.data() + static_cast<size_t>(k) * win_area;
+            for (int p = 0; p < win_area; ++p)
+                res.pdfs[i][p] = static_cast<float>(spot_model[p]);
         }
     }
-
-    // Mark error indices with -100 (matching Python — after PDF computation) // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
-    for (int ei : unpacked.err_indices) {
-        res.x_vars[ei] = -100.0f;
-        res.y_vars[ei] = -100.0f;
-    } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
-
     return res;
-} // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
+}
 
 // ============================================================
 // Subtract PDF (deflation) // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
 // ============================================================
+// DEPRECATED (deflation): do not modify. See the note above subtract_pdf() in include/localization.h.
 
 void subtract_pdf(
     std::vector<float>& ext_imgs,
@@ -1052,9 +1377,15 @@ void subtract_pdf(
 // Parameter generation
 // ============================================================
 
+int window_from_psf_sigma(double psf_sigma) {
+    // Size of the sliding window (odd number of pixels) that contains a PSF of the given width.
+    return std::max(5, 2 * static_cast<int>(std::ceil(PSF_WINDOW_SIGMAS * psf_sigma)) + 1);
+}
+
 static void params_gen(int win_s,
     std::vector<WinParams>& single_ws, std::vector<float>& single_rad,
-    std::vector<WinParams>& multi_ws, std::vector<float>& multi_rad
+    std::vector<WinParams>& multi_ws, std::vector<float>& multi_rad,
+    double psf_sigma = 0.0
 ) {
     if (win_s < 5) win_s = 5;
     if (win_s % 2 == 0) win_s += 1;
@@ -1065,6 +1396,9 @@ static void params_gen(int win_s,
     for (auto& ws : single_ws) single_rad.push_back((ws.w / 2) / 2.0f);
     multi_rad.clear();
     for (auto& ws : multi_ws) multi_rad.push_back((ws.w / 2) / 2.0f);
+    // PSF width given by the user: the template has this width, it does not follow the window size.
+    if (psf_sigma > 0.0)
+        for (auto& r : single_rad) r = static_cast<float>(psf_sigma);
 }
 
 // ============================================================
@@ -1110,7 +1444,7 @@ void compute_background_stats(
             float rho = result.infos[f][i][2];
             float amp = result.infos[f][i][3];
 
-            // Skip spots with invalid Guo fit (xvar/yvar set to -100 on regression error)
+            // Skip spots without a valid fit (xvar/yvar not above 0)
             if (!(xv > 0.0f) || !(yv > 0.0f)) continue;
 
             int ws_pdf = static_cast<int>(std::sqrt(static_cast<float>(result.pdfs[f][i].size())));
@@ -1242,16 +1576,17 @@ void compute_background_stats(
 // Core localization (forward + backward) // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
 // ============================================================
 
-LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
+LocalizationResult localize(
     const std::vector<float>& imgs, int nb_imgs, int rows, int cols,
     int window_size, float threshold_alpha, int shift,
     int deflation_loop_backward,
-    NumpyRNG* external_rng
+    NumpyRNG* external_rng,
+    double psf_sigma
 ) {
     // Generate window params
     std::vector<WinParams> single_ws, multi_ws;
     std::vector<float> single_rad, multi_rad;
-    params_gen(window_size, single_ws, single_rad, multi_ws, multi_rad);
+    params_gen(window_size, single_ws, single_rad, multi_ws, multi_rad, psf_sigma);
 
     // Compute background
     std::vector<WinParams> all_ws = single_ws;
@@ -1261,7 +1596,8 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
     // Generate Gaussian PSFs
     std::vector<Image2D> forward_grids, backward_grids;
     for (size_t i = 0; i < single_ws.size(); ++i)
-        forward_grids.push_back(gauss_psf(single_ws[i].w, single_ws[i].h, single_rad[i]));
+        forward_grids.push_back(psf_sigma > 0.0 ? gauss_psf_from_sigma(single_ws[i].w, single_ws[i].h, psf_sigma)
+                                                : gauss_psf(single_ws[i].w, single_ws[i].h, single_rad[i]));
     for (size_t i = 0; i < multi_ws.size(); ++i)
         backward_grids.push_back(gauss_psf(multi_ws[i].w, multi_ws[i].h, multi_rad[i]));
 
@@ -1311,7 +1647,7 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
         bg_batch_idx++;
     } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
 
-    // Initial parameters for Guo regression
+    // Initial parameters of the fit used up to version 1.6.3 (passed on, no longer used)
     float p0[6] = {1.5f, 0.0f, 1.5f, 0.0f, 0.0f, 0.5f};
 
     // Result
@@ -1338,13 +1674,9 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
                                          extend, ws0.w, ws0.h, shift, nb_crops);
         }
 
-        // Compute bg_squared_sums
-        std::vector<float> bg_sq_sums(nb_imgs);
-        for (int n = 0; n < nb_imgs; ++n)
-            bg_sq_sums[n] = ws0.w * ws0.h * bg_means[n] * bg_means[n];
-
-        // Compute likelihood
-        std::vector<float> lik;
+        // For every sliding window: the fitted height (before negative values are set to 0) and the centre pixel
+        // minus the mean of the window
+        std::vector<float> i_raw, centre, g_bar;
         if (USE_GPU) {
             int sw = ws0.h * ws0.w;
             std::vector<float> gdata(sw);
@@ -1352,12 +1684,17 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
             for (int i = 0; i < ws0.h; ++i)
                 for (int j = 0; j < ws0.w; ++j)
                     gdata[i * ws0.w + j] = grid0.data[i * grid0.cols + j];
-            lik = gpu::likelihood_gpu(crop_imgs, gdata, gmean, bg_sq_sums, bg_means,
-                                       nb_imgs, nb_crops, sw);
+            gpu::window_values_gpu(crop_imgs, gdata, gmean, nb_imgs, nb_crops, sw, i_raw, centre);
+            g_bar.resize(sw);
+            for (int i = 0; i < sw; ++i)
+                g_bar[i] = gdata[i] - gmean;
         } else {
-            lik = likelihood(crop_imgs, grid0, bg_sq_sums, bg_means,
-                              nb_imgs, nb_crops, ws0.h, ws0.w);
+            window_values(crop_imgs, grid0, nb_imgs, nb_crops, ws0.h, ws0.w, i_raw, centre, g_bar);
         }
+
+        // The fitted height of every window against the noise of the image, measured from the image itself
+        std::vector<float> lik = likelihood_noise(i_raw, centre, g_bar, imgs, ext_imgs, nb_imgs, rows, cols,
+                                                   extend, ws0.w, shift, nb_crops, REMOVE_SINGLE);
 
         // Map likelihood back to image space // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-12 20:50
         auto h_map = mapping(lik, nb_imgs, rows, cols, shift);
@@ -1372,8 +1709,8 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
             hmap_batch_idx++;
         } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
 
-        // Thresholds for single window — use bg_result.thresholds directly
-        auto& thresholds = bg_result.thresholds;
+        // The detection threshold as the user gives it: the noise of the image is already in the likelihood
+        std::vector<float> thresholds(nb_imgs, threshold_alpha);
 
         // Region max filter with NMS (matching Python region_max_filter) // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
         // Step 1: Find local maxima above threshold
@@ -1381,30 +1718,39 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
         int c_half = (shift == 0) ? ws0.w / 2 : shift;
         struct CandInfo { int frame; int r; int c; float score; };
         std::vector<std::vector<CandInfo>> per_frame_cands(nb_imgs);
+        // (An error cannot leave a parallel loop by itself: when the memory runs out inside one, it is noted and
+        // raised again after the loop.)
+        bool out_of_memory = false;
 
         #pragma omp parallel for schedule(static)
         for (int n = 0; n < nb_imgs; ++n) {
-            float thresh = thresholds[n];
-            for (int r = 0; r < rows; ++r) {
-                for (int c = 0; c < cols; ++c) {
-                    int idx = n * rows * cols + r * cols + c;
-                    if (h_map[idx] <= thresh) continue;
+            try {
+                float thresh = thresholds[n];
+                for (int r = 0; r < rows; ++r) {
+                    for (int c = 0; c < cols; ++c) {
+                        int idx = n * rows * cols + r * cols + c;
+                        if (h_map[idx] <= thresh) continue;
 
-                    int r0 = std::max(0, r - r_half);
-                    int r1 = std::min(rows, r + r_half + 1);
-                    int c0 = std::max(0, c - c_half);
-                    int c1 = std::min(cols, c + c_half + 1);
+                        int r0 = std::max(0, r - r_half);
+                        int r1 = std::min(rows, r + r_half + 1);
+                        int c0 = std::max(0, c - c_half);
+                        int c1 = std::min(cols, c + c_half + 1);
 
-                    float local_max = 0.0f;
-                    for (int ri = r0; ri < r1; ++ri)
-                        for (int ci = c0; ci < c1; ++ci)
-                            local_max = std::max(local_max, h_map[n * rows * cols + ri * cols + ci]);
+                        float local_max = 0.0f;
+                        for (int ri = r0; ri < r1; ++ri)
+                            for (int ci = c0; ci < c1; ++ci)
+                                local_max = std::max(local_max, h_map[n * rows * cols + ri * cols + ci]);
 
-                    if (h_map[idx] == local_max)
-                        per_frame_cands[n].push_back({n, r, c, h_map[idx]});
+                        if (h_map[idx] == local_max)
+                            per_frame_cands[n].push_back({n, r, c, h_map[idx]});
+                    }
                 }
+            } catch (const std::bad_alloc&) {
+                #pragma omp critical(localization_out_of_memory)
+                out_of_memory = true;
             }
         }
+        if (out_of_memory) throw std::bad_alloc();
 
         // Step 2: Per-frame NMS with mask (sort by score desc, suppress overlaps) // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
         // Matching Python: mask[row_min:row_max, col_min:col_max] = 1 (exclusive upper bound)
@@ -1413,23 +1759,29 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
 
         #pragma omp parallel for schedule(static)
         for (int n = 0; n < nb_imgs; ++n) {
-            auto& cands = per_frame_cands[n];
-            std::sort(cands.begin(), cands.end(),
-                      [](const CandInfo& a, const CandInfo& b) { return a.score > b.score; });
+            try {
+                auto& cands = per_frame_cands[n];
+                std::sort(cands.begin(), cands.end(),
+                          [](const CandInfo& a, const CandInfo& b) { return a.score > b.score; });
 
-            std::vector<std::vector<uint8_t>> mask(rows, std::vector<uint8_t>(cols, 0));
-            for (auto& cand : cands) {
-                if (mask[cand.r][cand.c] != 0) continue;
-                per_frame_indices[n].push_back({n, cand.r, cand.c});
-                int r0 = std::max(0, cand.r - ext_nms);
-                int r1 = std::min(rows - 1, cand.r + ext_nms);
-                int c0 = std::max(0, cand.c - ext_nms);
-                int c1 = std::min(cols - 1, cand.c + ext_nms);
-                for (int ri = r0; ri < r1; ++ri)
-                    for (int ci = c0; ci < c1; ++ci)
-                        mask[ri][ci] = 1;
+                std::vector<std::vector<uint8_t>> mask(rows, std::vector<uint8_t>(cols, 0));
+                for (auto& cand : cands) {
+                    if (mask[cand.r][cand.c] != 0) continue;
+                    per_frame_indices[n].push_back({n, cand.r, cand.c});
+                    int r0 = std::max(0, cand.r - ext_nms);
+                    int r1 = std::min(rows - 1, cand.r + ext_nms);
+                    int c0 = std::max(0, cand.c - ext_nms);
+                    int c1 = std::min(cols - 1, cand.c + ext_nms);
+                    for (int ri = r0; ri < r1; ++ri)
+                        for (int ci = c0; ci < c1; ++ci)
+                            mask[ri][ci] = 1;
+                }
+            } catch (const std::bad_alloc&) {
+                #pragma omp critical(localization_out_of_memory)
+                out_of_memory = true;
             }
         }
+        if (out_of_memory) throw std::bad_alloc();
         // Merge in frame order (deterministic)
         std::vector<DetIndex> indices;
         for (int n = 0; n < nb_imgs; ++n)
@@ -1488,7 +1840,7 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
 
 
             // Run image regression
-            auto reg = image_regression(regress_imgs, bg_regress, nb_det, ws, ws, p0, 5);
+            auto reg = image_regression(regress_imgs, bg_regress, nb_det, ws, ws, p0, 5, psf_sigma);
 
             // Filter errors and collect valid results
             std::vector<int> err_indices;
@@ -1517,7 +1869,8 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
 
                 result.coords[n].push_back({x_coord, y_coord, z_coord});
                 result.pdfs[n].push_back(reg.pdfs[d]);
-                result.infos[n].push_back({reg.x_vars[d], reg.y_vars[d], reg.rhos[d], reg.amps[d]});
+                result.infos[n].push_back({reg.x_vars[d], reg.y_vars[d], reg.rhos[d], reg.amps[d],
+                                           reg.bgs_fit[d], reg.noise_sds[d]});
 
                 // Collect indices for deflation
                 del_indices.push_back({n,
@@ -1526,6 +1879,7 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
             }
 
             // Deflation: subtract fitted PSFs from extended images
+            // DEPRECATED (deflation): the subtracted images are used only by the backward (deflation) pass.
             if (!del_indices.empty()) {
                 // Gather pdfs for valid detections only
                 std::vector<std::vector<float>> valid_pdfs;
@@ -1549,6 +1903,8 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
     // ==============================
     // BACKWARD PASS (multi-window) // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
     // ==============================
+    // DEPRECATED (deflation): this backward pass is skipped when deflation_loop_backward is 0.
+    // See the note above subtract_pdf() in include/localization.h.
     for (int df_loop = 0; df_loop < deflation_loop_backward; ++df_loop) {
         int nb_multi = static_cast<int>(multi_ws.size());
 
@@ -1681,258 +2037,530 @@ LocalizationResult localize( // Modified by Claude (claude-opus-4-6, Anthropic A
     return result;
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
 
-// ============================================================ // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-// Localize from pre-built extended images
-// ============================================================
-LocalizationResult localize_from_ext( // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    const std::vector<float>& ext_imgs_in,
-    int nb_imgs, int rows, int cols, int ext_rows, int ext_cols,
-    int window_size, float threshold_alpha, int shift,
-    int extend
-) {
-    // Generate window params
-    std::vector<WinParams> single_ws, multi_ws; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    std::vector<float> single_rad, multi_rad;
-    params_gen(window_size, single_ws, single_rad, multi_ws, multi_rad);
-
-    // We need original (non-extended) images for background computation // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    int half_ext = extend / 2;
-    std::vector<float> imgs(nb_imgs * rows * cols);
-    for (int n = 0; n < nb_imgs; ++n)
-        for (int r = 0; r < rows; ++r)
-            for (int c = 0; c < cols; ++c)
-                imgs[n * rows * cols + r * cols + c] = // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-                    ext_imgs_in[n * ext_rows * ext_cols + (r + half_ext) * ext_cols + (c + half_ext)];
-
-    // Compute background from original images // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    std::vector<WinParams> all_ws = single_ws;
-    all_ws.insert(all_ws.end(), multi_ws.begin(), multi_ws.end());
-    auto bg_result = compute_background(imgs, nb_imgs, rows, cols, all_ws, threshold_alpha);
-
-    // Make a mutable copy of ext_imgs // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    std::vector<float> ext_imgs(ext_imgs_in);
-
-    // Generate Gaussian PSFs
-    std::vector<Image2D> forward_grids, backward_grids; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    for (size_t i = 0; i < single_ws.size(); ++i)
-        forward_grids.push_back(gauss_psf(single_ws[i].w, single_ws[i].h, single_rad[i]));
-    for (size_t i = 0; i < multi_ws.size(); ++i)
-        backward_grids.push_back(gauss_psf(multi_ws[i].w, multi_ws[i].h, multi_rad[i]));
-
-    // Background means // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    auto& bg_vec = bg_result.bgs[multi_ws[0].w];
-    std::vector<float> bg_means(nb_imgs);
-    for (int n = 0; n < nb_imgs; ++n)
-        bg_means[n] = bg_vec[n * multi_ws[0].w * multi_ws[0].h];
-
-    // Initial parameters for Guo regression
-    float p0[6] = {1.5f, 0.0f, 1.5f, 0.0f, 0.0f, 0.5f}; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-
-    // Result
-    LocalizationResult result;
-    result.coords.resize(nb_imgs);
-    result.pdfs.resize(nb_imgs);
-    result.infos.resize(nb_imgs);
-
-    // FORWARD PASS — same as localize() // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    {
-        auto& ws0 = single_ws[0];
-        auto& grid0 = forward_grids[0];
-
-        int nb_crops = 0; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-12 20:50
-        std::vector<float> crop_imgs;
-        if (USE_GPU) {
-            crop_imgs = gpu::image_cropping_gpu(ext_imgs, nb_imgs, ext_rows, ext_cols,
-                                                 extend, ws0.w, ws0.h, shift, nb_crops);
-        } else {
-            crop_imgs = image_cropping(ext_imgs, nb_imgs, ext_rows, ext_cols,
-                                         extend, ws0.w, ws0.h, shift, nb_crops);
-        }
-
-        std::vector<float> bg_sq_sums(nb_imgs);
-        for (int n = 0; n < nb_imgs; ++n)
-            bg_sq_sums[n] = ws0.w * ws0.h * bg_means[n] * bg_means[n];
-
-        std::vector<float> lik;
-        if (USE_GPU) {
-            int sw = ws0.h * ws0.w;
-            std::vector<float> gdata(sw);
-            float gmean = image_mean(grid0);
-            for (int i = 0; i < ws0.h; ++i)
-                for (int j = 0; j < ws0.w; ++j)
-                    gdata[i * ws0.w + j] = grid0.data[i * grid0.cols + j];
-            lik = gpu::likelihood_gpu(crop_imgs, gdata, gmean, bg_sq_sums, bg_means,
-                                       nb_imgs, nb_crops, sw);
-        } else {
-            lik = likelihood(crop_imgs, grid0, bg_sq_sums, bg_means,
-                              nb_imgs, nb_crops, ws0.h, ws0.w);
-        }
-
-        auto h_map = mapping(lik, nb_imgs, rows, cols, shift);
-        auto& thresholds = bg_result.thresholds;
-
-
-        // NMS detection — identical to localize() // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
-        int r_half = (shift == 0) ? ws0.h / 2 : shift;
-        int c_half = (shift == 0) ? ws0.w / 2 : shift;
-        struct CandInfo { int frame; int r; int c; float score; };
-        std::vector<std::vector<CandInfo>> per_frame_cands(nb_imgs);
-
-        #pragma omp parallel for schedule(static)
-        for (int n = 0; n < nb_imgs; ++n) {
-            float thresh = thresholds[n];
-            for (int r = 0; r < rows; ++r) {
-                for (int c = 0; c < cols; ++c) {
-                    int idx = n * rows * cols + r * cols + c;
-                    if (h_map[idx] <= thresh) continue;
-                    int r0 = std::max(0, r - r_half);
-                    int r1 = std::min(rows, r + r_half + 1);
-                    int c0 = std::max(0, c - c_half);
-                    int c1 = std::min(cols, c + c_half + 1);
-                    float local_max = 0.0f;
-                    for (int ri = r0; ri < r1; ++ri)
-                        for (int ci = c0; ci < c1; ++ci)
-                            local_max = std::max(local_max, h_map[n * rows * cols + ri * cols + ci]);
-                    if (h_map[idx] == local_max)
-                        per_frame_cands[n].push_back({n, r, c, h_map[idx]});
-                }
-            }
-        }
-
-        std::vector<std::vector<DetIndex>> per_frame_indices(nb_imgs);
-        int ext_nms = (shift == 0) ? (ws0.w - 1) / 2 : shift;
-
-        #pragma omp parallel for schedule(static)
-        for (int n = 0; n < nb_imgs; ++n) {
-            auto& cands = per_frame_cands[n];
-            std::sort(cands.begin(), cands.end(),
-                      [](const CandInfo& a, const CandInfo& b) { return a.score > b.score; });
-            std::vector<std::vector<uint8_t>> mask(rows, std::vector<uint8_t>(cols, 0));
-            for (auto& cand : cands) {
-                if (mask[cand.r][cand.c] != 0) continue;
-                per_frame_indices[n].push_back({n, cand.r, cand.c});
-                int r0 = std::max(0, cand.r - ext_nms);
-                int r1 = std::min(rows - 1, cand.r + ext_nms);
-                int c0 = std::max(0, cand.c - ext_nms);
-                int c1 = std::min(cols - 1, cand.c + ext_nms);
-                for (int ri = r0; ri < r1; ++ri)
-                    for (int ci = c0; ci < c1; ++ci)
-                        mask[ri][ci] = 1;
-            }
-        }
-        std::vector<DetIndex> indices;
-        for (int n = 0; n < nb_imgs; ++n)
-            indices.insert(indices.end(), per_frame_indices[n].begin(), per_frame_indices[n].end());
-        // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
-
-        if (!indices.empty()) { // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-            int ws = ws0.w;
-            int win_area = ws * ws;
-            int nb_det = static_cast<int>(indices.size());
-            std::vector<float> regress_imgs(nb_det * win_area);
-            std::vector<float> bg_regress(nb_det * win_area);
-            std::vector<int> ns(nb_det), det_rs(nb_det), det_cs(nb_det);
-
-            for (int d = 0; d < nb_det; ++d) {
-                int n = indices[d].frame;
-                int r = indices[d].row;
-                int c = indices[d].col;
-                ns[d] = n; det_rs[d] = r; det_cs[d] = c;
-                int crop_idx = (r / shift) * (cols / shift) + (c / shift);
-                int nb_crops_total = nb_crops;
-                if (crop_idx < nb_crops_total) {
-                    for (int p = 0; p < win_area; ++p)
-                        regress_imgs[d * win_area + p] = crop_imgs[n * nb_crops_total * win_area + crop_idx * win_area + p];
-                }
-                auto& bg_for_ws = bg_result.bgs[ws];
-                for (int p = 0; p < win_area; ++p)
-                    bg_regress[d * win_area + p] = bg_for_ws[n * win_area + p];
-            }
-
-            auto reg = image_regression(regress_imgs, bg_regress, nb_det, ws, ws, p0, 5);
-
-            std::vector<int> err_indices;
-            for (int d = 0; d < nb_det; ++d) {
-                if (reg.x_vars[d] < 0 || reg.y_vars[d] < 0 ||
-                    reg.x_vars[d] > 3 * ws || reg.y_vars[d] > 3 * ws ||
-                    reg.rhos[d] > 1 || reg.rhos[d] < -1)
-                    err_indices.push_back(d);
-            }
-
-            std::vector<std::array<int, 3>> del_indices;
-            for (int d = 0; d < nb_det; ++d) {
-                if (std::find(err_indices.begin(), err_indices.end(), d) != err_indices.end())
-                    continue;
-                int n = ns[d];
-                float r_f = det_rs[d] + reg.ys[d];
-                float c_f = det_cs[d] + reg.xs[d];
-                if (r_f <= -1 || r_f >= rows || c_f <= -1 || c_f >= cols)
-                    continue;
-                float x_coord = std::max(0.0f, std::min(r_f, static_cast<float>(rows - 1)));
-                float y_coord = std::max(0.0f, std::min(c_f, static_cast<float>(cols - 1)));
-                result.coords[n].push_back({x_coord, y_coord, 0.0f});
-                result.pdfs[n].push_back(reg.pdfs[d]);
-                result.infos[n].push_back({reg.x_vars[d], reg.y_vars[d], reg.rhos[d], reg.amps[d]});
-                del_indices.push_back({n,
-                    static_cast<int>(std::round(det_rs[d] + reg.ys[d])),
-                    static_cast<int>(std::round(det_cs[d] + reg.xs[d]))});
-            }
-
-            if (!del_indices.empty()) {
-                std::vector<std::vector<float>> valid_pdfs;
-                int valid_idx = 0;
-                for (int d = 0; d < nb_det; ++d) {
-                    if (std::find(err_indices.begin(), err_indices.end(), d) != err_indices.end())
-                        continue;
-                    int n = ns[d];
-                    float r_f = det_rs[d] + reg.ys[d];
-                    float c_f = det_cs[d] + reg.xs[d];
-                    if (r_f <= -1 || r_f >= rows || c_f <= -1 || c_f >= cols)
-                        continue;
-                    valid_pdfs.push_back(reg.pdfs[d]);
-                }
-                subtract_pdf(ext_imgs, nb_imgs, ext_rows, ext_cols,
-                             valid_pdfs, del_indices, ws, ws, bg_means, extend);
-            }
-        }
-    }
-
-    return result; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-}
-
 // ============================================================
 // Top-level run
 // ============================================================
 
-bool run(const std::string& input_video_path, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+// ============================================================
+// Interferometric videos
+// ============================================================
+// The spots of such a video are bright OR dark on a background near zero, and a particle can change its sign from
+// frame to frame. The detection and the fit look for bright spots only, and they are not changed: run() hands them
+// the frames twice, as they are (bright spots) and with their sign flipped (the dark spots then show as bright
+// ones). What follows is the post-processing of the two results: the spots that the detection sees only because of
+// something of the other sign beside them are taken out (remove_shadows(), then median_check()).
+// (Python: Localization.py, same names.)
+
+static const double SHADOW_SHARE = 0.5;    // see remove_shadows()
+static const double SHADOW_CLEAR = 12.0;   // see remove_shadows()
+static const double MEDIAN_SHARE = 0.5;    // see median_check()
+
+// The fit results of the sweep on the flipped frames, expressed in the frames as they are. The frames are scaled to
+// 0..1 and the flipped frame is 1 - frame: a spot fitted there as B' + A' g(x, y) is (1 - B') - A' g(x, y) in the
+// frame as it is. Its amplitude is -A' (a dark spot has a negative amplitude), its background 1 - B'.
+static void dark_spots_to_original(LocalizationResult& dark) {
+    for (auto& frame_infos : dark.infos) {
+        for (auto& info : frame_infos) {
+            info[3] = -info[3];
+            info[4] = 1.0f - info[4];
+        }
+    }
+}
+
+// The fitted Gaussian of a spot, with height 1, at the pixel (pixel_row, pixel_col) (x = column, y = row, as in the fit).
+static inline double fitted_gaussian(double pixel_row, double pixel_col, double row, double col,
+                                     double x_var, double y_var, double rho) {
+    const double dx = pixel_col - col;
+    const double dy = pixel_row - row;
+    const double k = std::max(1.0 - rho * rho, 1e-12);
+    return std::exp(-(dx * dx / x_var + dy * dy / y_var - 2.0 * rho * dx * dy / std::sqrt(x_var * y_var)) / (2.0 * k));
+}
+
+// The height of `shape` that best matches `values` when a constant level is fitted together with it (least squares):
+// sum((values - their mean) x (shape - its mean)) / sum((shape - its mean)^2), and that last sum in `norm` (with
+// noise of standard deviation s in every pixel, the standard error of the height is s / sqrt(norm)). False when the
+// shape is flat over these pixels.
+static bool matched_height(const std::vector<double>& values, const std::vector<double>& shape, double& height,
+                           double& norm) {
+    const size_t n = values.size();
+    if (n == 0) return false;
+    double mean_values = 0.0, mean_shape = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        mean_values += values[i];
+        mean_shape += shape[i];
+    }
+    mean_values /= static_cast<double>(n);
+    mean_shape /= static_cast<double>(n);
+    double product = 0.0;
+    norm = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double centred = shape[i] - mean_shape;
+        norm += centred * centred;
+        product += (values[i] - mean_values) * centred;
+    }
+    if (!(norm > 0.0)) return false;
+    height = product / norm;
+    return true;
+}
+
+// The median of the values (an even number of them: the mean of the two in the middle, as numpy.median). The values
+// are reordered.
+static double median_of(std::vector<double>& values) {
+    const size_t n = values.size();
+    if (n == 0) return 0.0;
+    std::nth_element(values.begin(), values.begin() + n / 2, values.end());
+    double median = values[n / 2];
+    if (n % 2 == 0) {
+        const double below = *std::max_element(values.begin(), values.begin() + n / 2);
+        median = (below + median) / 2.0;
+    }
+    return median;
+}
+
+// How much a matched height really scatters in this frame. The height of the PSF template is read (as matched_height
+// does) on the windows of a tiling of the frame, one window beside the other from the top left corner; returned:
+// their robust standard deviation, 1.4826 x the median distance from their median (the windows that hold a spot do
+// not count), and sum((template - its mean)^2) in template_norm. Read this way the value also holds when the noise of
+// neighbouring pixels is linked (a smoothed or enlarged video), where a noise read from the differences between
+// neighbouring pixels is far too small. 0 when the frame holds fewer than 16 such windows.
+static double height_scatter(const float* frame, int height, int width, int half,
+                             const std::vector<double>& psf_template, double& template_norm) {
+    const int w = 2 * half + 1;
+    const size_t n = static_cast<size_t>(w) * w;
+    double mean_template = 0.0;
+    for (size_t k = 0; k < n; ++k) mean_template += psf_template[k];
+    mean_template /= static_cast<double>(n);
+    template_norm = 0.0;
+    for (size_t k = 0; k < n; ++k) template_norm += (psf_template[k] - mean_template) * (psf_template[k] - mean_template);
+    if (height < w || width < w) return 0.0;
+    std::vector<double> heights;
+    for (int r0 = 0; r0 + w <= height; r0 += w) {
+        for (int c0 = 0; c0 + w <= width; c0 += w) {
+            double mean_values = 0.0;
+            for (int r = 0; r < w; ++r)
+                for (int c = 0; c < w; ++c) mean_values += frame[static_cast<size_t>(r0 + r) * width + c0 + c];
+            mean_values /= static_cast<double>(n);
+            double product = 0.0;
+            for (int r = 0; r < w; ++r)
+                for (int c = 0; c < w; ++c)
+                    product += (frame[static_cast<size_t>(r0 + r) * width + c0 + c] - mean_values)
+                               * (psf_template[static_cast<size_t>(r) * w + c] - mean_template);
+            heights.push_back(product / template_norm);
+        }
+    }
+    if (heights.size() < 16) return 0.0;
+    const double middle = median_of(heights);
+    for (double& value : heights) value = std::abs(value - middle);
+    return 1.4826 * median_of(heights);
+}
+
+// The spots of one frame that are shadows (1 = shadow). See remove_shadows(). left_over: working memory.
+static std::vector<char> shadows_of_frame(const float* frame, int height, int width,
+                                          const std::vector<std::array<float, 3>>& coords,
+                                          const std::vector<std::array<float, 6>>& infos,
+                                          int half, const std::vector<double>& psf_template, double share,
+                                          double clear, std::vector<double>& left_over) {
+    const int n = static_cast<int>(coords.size());
+    const int w = 2 * half + 1;
+    std::vector<char> shadow(n, 0), bright(n, 0), valid(n, 0), kept(n, 0);
+    std::vector<double> rows(n), cols(n), x_var(n), y_var(n), rho(n), amp(n), width_of(n), reach(n), strength(n, 0.0);
+    std::vector<int> centre_row(n), centre_col(n), row_a(n), row_b(n), col_a(n), col_b(n);
+    for (int i = 0; i < n; ++i) {
+        rows[i] = coords[i][0];
+        cols[i] = coords[i][1];
+        x_var[i] = infos[i][0];
+        y_var[i] = infos[i][1];
+        rho[i] = infos[i][2];
+        amp[i] = infos[i][3];
+        bright[i] = amp[i] >= 0.0;
+        valid[i] = x_var[i] > 0.0 && y_var[i] > 0.0 && amp[i] != 0.0;
+        width_of[i] = valid[i] ? std::sqrt(std::max(x_var[i], y_var[i])) : 0.0;
+        // the pixel a spot lies in: the nearest whole number, a half going up (the same in the Python version)
+        centre_row[i] = static_cast<int>(std::floor(rows[i] + 0.5));
+        centre_col[i] = static_cast<int>(std::floor(cols[i] + 0.5));
+        row_a[i] = std::max(0, centre_row[i] - half);
+        row_b[i] = std::min(height, centre_row[i] + half + 1);
+        col_a[i] = std::max(0, centre_col[i] - half);
+        col_b[i] = std::min(width, centre_col[i] + half + 1);
+        // how far the Gaussian of a spot can be felt in the window of another one
+        reach[i] = half * std::sqrt(2.0) + 5.0 * width_of[i] + 1.0;
+    }
+
+    // 1. the order: by the height of the PSF found in the frame at the place of each spot (what the detection saw)
+    std::vector<double> values, shape;
+    for (int i = 0; i < n; ++i) {
+        if (!(row_a[i] < row_b[i] && col_a[i] < col_b[i])) continue;
+        values.clear();
+        shape.clear();
+        for (int r = row_a[i]; r < row_b[i]; ++r) {
+            for (int c = col_a[i]; c < col_b[i]; ++c) {
+                values.push_back(frame[static_cast<size_t>(r) * width + c]);
+                shape.push_back(psf_template[static_cast<size_t>(r - (centre_row[i] - half)) * w + (c - (centre_col[i] - half))]);
+            }
+        }
+        double found = 0.0, norm = 0.0;
+        if (matched_height(values, shape, found, norm)) strength[i] = std::abs(found);
+    }
+    std::vector<int> order(n);
+    for (int i = 0; i < n; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return strength[a] > strength[b]; });
+
+    // 2. from the strongest to the weakest: test, then subtract the spots that are kept
+    const size_t frame_size = static_cast<size_t>(height) * width;
+    left_over.resize(frame_size);                    // the frame minus the Gaussians of the spots kept so far
+    for (size_t k = 0; k < frame_size; ++k) left_over[k] = frame[k];
+    double scatter = -1.0, template_norm = 0.0;      // of a matched height in this frame: read when first needed
+    for (int i : order) {
+        double subtracted_height = amp[i];
+        if (valid[i] && row_a[i] < row_b[i] && col_a[i] < col_b[i]) {
+            bool near = false;
+            for (int j = 0; j < n && !near; ++j) {
+                near = kept[j] && bright[j] != bright[i]
+                       && std::hypot(rows[j] - rows[i], cols[j] - cols[i]) <= reach[j];
+            }
+            if (near) {
+                values.clear();
+                shape.clear();
+                for (int r = row_a[i]; r < row_b[i]; ++r) {
+                    for (int c = col_a[i]; c < col_b[i]; ++c) {
+                        values.push_back(left_over[static_cast<size_t>(r) * width + c]);
+                        shape.push_back(fitted_gaussian(r, c, rows[i], cols[i], x_var[i], y_var[i], rho[i]));
+                    }
+                }
+                double left = 0.0, norm = 0.0;
+                if (matched_height(values, shape, left, norm) && left / amp[i] < share) {
+                    // Less than `share` of the fitted amplitude is left. The spot is kept all the same when what is
+                    // left of it stands clearly above the noise: its fitted amplitude was too large (the fit had the
+                    // stronger spot in its window), but its own Gaussian is in the frame.
+                    if (scatter < 0.0) scatter = height_scatter(frame, height, width, half, psf_template, template_norm);
+                    const double sign = amp[i] >= 0.0 ? 1.0 : -1.0;
+                    // (the scatter is that of the PSF template: brought to the shape of this spot)
+                    if (scatter > 0.0 && left * sign >= clear * scatter * std::sqrt(template_norm / norm)) {
+                        subtracted_height = left;    // ... and it is subtracted with the height that is there
+                    } else {
+                        shadow[i] = 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (valid[i]) {
+            const int box = static_cast<int>(std::ceil(5.0 * width_of[i])) + 1;
+            const int ra = std::max(0, centre_row[i] - box), rb = std::min(height, centre_row[i] + box + 1);
+            const int ca = std::max(0, centre_col[i] - box), cb = std::min(width, centre_col[i] + box + 1);
+            for (int r = ra; r < rb; ++r) {
+                for (int c = ca; c < cb; ++c) {
+                    left_over[static_cast<size_t>(r) * width + c] -=
+                        subtracted_height * fitted_gaussian(r, c, rows[i], cols[i], x_var[i], y_var[i], rho[i]);
+                }
+            }
+            kept[i] = 1;
+        }
+    }
+    return shadow;
+}
+
+// Takes out the shadows of the spots of an interferometric video.
+//
+// The detection compares each window with its own mean. Around a spot it therefore sees a weak spot of the OPPOSITE
+// sign: the spot sits at the edge of the windows around it and lifts their mean. In an ordinary video these shadows
+// are dark and are never looked for; here the other sweep finds them. Two or three spots of the same sign close
+// together add their shadows, and the shadow of a spot wider than the PSF lies farther out.
+//
+// The rule, frame by frame (only frames that hold spots of both signs):
+//   1. The spots are gone through from the strongest to the weakest. 'Strongest' = the height of the PSF found in
+//      the frame at the place of the spot (what the detection saw), not the fitted amplitude: the fit of a shadow
+//      can give a large amplitude that is not in the frame.
+//   2. A spot that has a stronger KEPT spot of the OTHER sign near it is tested: the Gaussians of all the spots kept
+//      so far are subtracted from the frame, and what is left is matched with the spot's own fitted Gaussian on the
+//      window around it (least squares, with a constant level). A real spot keeps its own Gaussian in the frame; a
+//      shadow has nothing of its own. The spot is kept when
+//        - at least `share` (half) of its fitted amplitude is left, or
+//        - what is left stands clearly above the noise: at least `clear` (12) standard errors of that height. The
+//          standard error is read from the frame itself (how much the height of the PSF scatters over the windows of
+//          a tiling of the frame), so it also holds for smoothed or enlarged videos. This is for a spot whose fit
+//          had the stronger spot in its window and gave an amplitude several times too large.
+//      Otherwise it is a shadow and is taken out.
+//   3. A spot that is kept is subtracted for the tests of the weaker ones (with its fitted amplitude; with the height
+//      that was left when it was kept by the second condition). A spot that is taken out is not.
+// A spot with no stronger kept spot of the other sign near it is never tested: it stays.
+//
+// Known limits (measured on simulated frames, see the report of the 1.6.4 update):
+//   - a real spot that lies on the shadow of a much stronger spot of the other sign (about 4 to 6 PSF widths from it)
+//     is taken out with the shadow when it is both weaker than the shadow and below the 12 standard errors;
+//   - two strong spots of opposite sign closer than about 5 PSF widths are fitted badly, and a false spot can stay
+//     beside them;
+//   - a shadow is taken out only when what casts it was itself localized. Shadows of things that are not localized
+//     stay: a single very bright or very dark pixel (100 noise sd or more), a spot cut by the frame edge that the
+//     detection missed, edges and steep steps of the background.
+//
+// images: the frames as they are (scaled to 0..1, not flipped), result.coords.size() frames of height x width.
+// Returns the number of spots taken out. (Python: Localization.remove_shadows, the same arithmetic.)
+static int remove_shadows(LocalizationResult& result, const std::vector<float>& images, int height, int width,
+                          int window, double psf_sigma, double share, double clear) {
+    const int half = window / 2;
+    const int w = 2 * half + 1;
+    std::vector<double> psf_template(static_cast<size_t>(w) * w);
+    for (int dr = -half; dr <= half; ++dr) {
+        for (int dc = -half; dc <= half; ++dc) {
+            psf_template[static_cast<size_t>(dr + half) * w + (dc + half)] =
+                std::exp(-(static_cast<double>(dr) * dr + static_cast<double>(dc) * dc) / (2.0 * psf_sigma * psf_sigma));
+        }
+    }
+    const size_t frame_size = static_cast<size_t>(height) * width;
+    std::vector<double> left_over;
+    int removed = 0;
+    for (size_t f = 0; f < result.coords.size(); ++f) {
+        const size_t n = result.coords[f].size();
+        if (n < 2 || (f + 1) * frame_size > images.size()) continue;
+        bool any_bright = false, any_dark = false;
+        for (const auto& info : result.infos[f]) {
+            if (info[3] >= 0.0f) any_bright = true;
+            else any_dark = true;
+        }
+        if (!any_bright || !any_dark) continue;
+        const std::vector<char> shadow = shadows_of_frame(images.data() + f * frame_size, height, width,
+                                                          result.coords[f], result.infos[f], half, psf_template,
+                                                          share, clear, left_over);
+        size_t out = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (shadow[i]) { ++removed; continue; }
+            if (out != i) {
+                result.coords[f][out] = result.coords[f][i];
+                result.pdfs[f][out] = std::move(result.pdfs[f][i]);
+                result.infos[f][out] = result.infos[f][i];
+            }
+            ++out;
+        }
+        result.coords[f].resize(out);
+        result.pdfs[f].resize(out);
+        result.infos[f].resize(out);
+    }
+    return removed;
+}
+
+// The z that a detection threshold stands for: the detection takes a window when
+// (n / 2) log(1 + z^2 / (n DETECTION_SCALE)) is above the threshold (noise_map), n = pixels of the window.
+static double threshold_z(double threshold, double window_pixels) {
+    return std::sqrt(window_pixels * DETECTION_SCALE * (std::exp(2.0 * threshold / window_pixels) - 1.0));
+}
+
+// Robust standard deviation of the noise of one pixel of a frame, from the differences between neighbouring pixels
+// (down and across together): 1.4826 x their median size / sqrt(2). Spots and a slowly changing background do not
+// count. Too small when the noise of neighbouring pixels is linked. sizes: working memory.
+static double pixel_noise(const float* frame, int height, int width, std::vector<double>& sizes) {
+    sizes.clear();
+    for (int r = 0; r + 1 < height; ++r)
+        for (int c = 0; c < width; ++c)
+            sizes.push_back(std::abs(static_cast<double>(frame[static_cast<size_t>(r + 1) * width + c])
+                                     - static_cast<double>(frame[static_cast<size_t>(r) * width + c])));
+    for (int r = 0; r < height; ++r)
+        for (int c = 0; c + 1 < width; ++c)
+            sizes.push_back(std::abs(static_cast<double>(frame[static_cast<size_t>(r) * width + c + 1])
+                                     - static_cast<double>(frame[static_cast<size_t>(r) * width + c])));
+    if (sizes.empty()) return 0.0;
+    return 1.4826 * median_of(sizes) / std::sqrt(2.0);
+}
+
+// The spots of one frame that do not pass the median check (1 = taken out). See median_check(). sizes, box_values:
+// working memory.
+static std::vector<char> fails_median_check(const float* frame, int height, int width,
+                                            const std::vector<std::array<float, 3>>& coords,
+                                            const std::vector<std::array<float, 6>>& infos,
+                                            int half, const std::vector<double>& psf_template, double z_of_threshold,
+                                            double share, std::vector<double>& sizes, std::vector<double>& box_values) {
+    const int n = static_cast<int>(coords.size());
+    const int w = 2 * half + 1;
+    std::vector<char> gone(n, 0);
+    // the standard error of a height of the PSF in this frame: the smaller of the two readings; a reading of 0 is no
+    // reading (too few windows for the scatter; for the pixel noise, a frame of whole numbers with little noise,
+    // where more than half of the neighbouring pixels are equal) and the other one is used alone
+    double template_norm = 0.0;
+    const double scatter = height_scatter(frame, height, width, half, psf_template, template_norm);
+    const double from_pixels = template_norm > 0.0 ? pixel_noise(frame, height, width, sizes) / std::sqrt(template_norm) : 0.0;
+    const double error = (scatter > 0.0 && from_pixels > 0.0) ? std::min(scatter, from_pixels) : std::max(scatter, from_pixels);
+    if (!(error > 0.0)) return gone;                 // a frame without noise: nothing to compare with
+    const double limit = share * z_of_threshold * error;
+    const int box = 2 * half;
+    for (int i = 0; i < n; ++i) {
+        // the pixel a spot lies in: the nearest whole number, a half going up (as in shadows_of_frame)
+        const int r0 = static_cast<int>(std::floor(static_cast<double>(coords[i][0]) + 0.5));
+        const int c0 = static_cast<int>(std::floor(static_cast<double>(coords[i][1]) + 0.5));
+        const int ra = std::max(0, r0 - half), rb = std::min(height, r0 + half + 1);
+        const int ca = std::max(0, c0 - half), cb = std::min(width, c0 + half + 1);
+        if (ra >= rb || ca >= cb) continue;
+        box_values.clear();
+        for (int r = std::max(0, r0 - box); r < std::min(height, r0 + box + 1); ++r)
+            for (int c = std::max(0, c0 - box); c < std::min(width, c0 + box + 1); ++c)
+                box_values.push_back(frame[static_cast<size_t>(r) * width + c]);
+        const double base = median_of(box_values);
+        double product = 0.0, norm = 0.0;
+        for (int r = ra; r < rb; ++r) {
+            for (int c = ca; c < cb; ++c) {
+                const double part = psf_template[static_cast<size_t>(r - (r0 - half)) * w + (c - (c0 - half))];
+                product += (static_cast<double>(frame[static_cast<size_t>(r) * width + c]) - base) * part;
+                norm += part * part;
+            }
+        }
+        const double found = product / norm;
+        const double sign = infos[i][3] >= 0.0f ? 1.0 : -1.0;
+        if (found * sign < limit) gone[i] = 1;
+    }
+    return gone;
+}
+
+// Takes out the spots of an interferometric video that have nothing of their own in the frame.
+//
+// The detection compares each window with its own MEAN. Something of the other sign at the edge of the window (a
+// spot, a step or a slope of the background) moves that mean, and the middle of the window then looks like a spot
+// although nothing is there. remove_shadows() takes such a spot out when what causes it was itself localized; this
+// check needs no neighbour. It asks every spot again, with a base that such a thing does not move: the MEDIAN of the
+// pixels around it.
+//
+// Per spot: the height of the PSF at the place of the spot, read in the frame against the median of a box of twice
+// the window (side 4 x half + 1 px) as the base:
+//     height = sum((window - median of the box) x PSF) / sum(PSF^2), in the sign of the spot.
+// The spot is kept when this height is at least `share` (half) of the weakest height the detection takes at the
+// threshold of the run: (z of the threshold) x (standard error of a height of the PSF in this frame). The standard
+// error is read from the frame in two ways and the smaller is used: the scatter of the height of the PSF over a
+// tiling of the frame (height_scatter: right when the noise of neighbouring pixels is linked, too large when the
+// frame is crowded with strong spots), and the noise of neighbouring pixels / sqrt(sum((PSF - its mean)^2))
+// (pixel_noise: right in a crowded frame, too small with linked noise). When one of the two reads 0 the other is
+// used alone. A spot seen by the detection only because its window mean was moved has a height near zero here; a
+// real spot keeps about its own height.
+//
+// Every spot of every frame is asked, after remove_shadows(). A frame without noise is left as it is.
+//
+// Known limits (measured on simulated frames, see the report of the 1.6.4 update):
+//   - a real weak spot that sits on a wide structure of the other sign (several PSF widths wide) can be taken out;
+//   - a false spot that has light of its own stays: a second localization of a real spot, a detection of noise;
+//   - in the middle of several strong spots of one sign that fill most of the box, the median itself is moved.
+//
+// images: the frames as they are (scaled to 0..1, not flipped), result.coords.size() frames of height x width.
+// Returns the number of spots taken out. (Python: Localization.median_check, the same arithmetic.)
+static int median_check(LocalizationResult& result, const std::vector<float>& images, int height, int width,
+                        int window, double psf_sigma, double threshold, double share) {
+    const int half = window / 2;
+    const int w = 2 * half + 1;
+    std::vector<double> psf_template(static_cast<size_t>(w) * w);
+    for (int dr = -half; dr <= half; ++dr) {
+        for (int dc = -half; dc <= half; ++dc) {
+            psf_template[static_cast<size_t>(dr + half) * w + (dc + half)] =
+                std::exp(-(static_cast<double>(dr) * dr + static_cast<double>(dc) * dc) / (2.0 * psf_sigma * psf_sigma));
+        }
+    }
+    const double z_of_threshold = threshold_z(threshold, static_cast<double>(w) * w);
+    const size_t frame_size = static_cast<size_t>(height) * width;
+    std::vector<double> sizes, box_values;
+    int removed = 0;
+    for (size_t f = 0; f < result.coords.size(); ++f) {
+        const size_t n = result.coords[f].size();
+        if (n < 1 || (f + 1) * frame_size > images.size()) continue;
+        const std::vector<char> gone = fails_median_check(images.data() + f * frame_size, height, width,
+                                                          result.coords[f], result.infos[f], half, psf_template,
+                                                          z_of_threshold, share, sizes, box_values);
+        size_t out = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (gone[i]) { ++removed; continue; }
+            if (out != i) {
+                result.coords[f][out] = result.coords[f][i];
+                result.pdfs[f][out] = std::move(result.pdfs[f][i]);
+                result.infos[f][out] = result.infos[f][i];
+            }
+            ++out;
+        }
+        result.coords[f].resize(out);
+        result.pdfs[f].resize(out);
+        result.infos[f].resize(out);
+    }
+    return removed;
+}
+
+// How many of these frames hold (almost) the same value in every pixel (a black or blank frame): after the frame is
+// divided by its largest value and cut to steps of 0.01, as the background estimate reads it, all its pixels are
+// equal. Nothing is localized in such a frame; run() says it once at the end. (Python: BLANK_FRAMES, blank_frames().)
+static int count_blank_frames(const float* imgs, int nb_imgs, int rows, int cols) {
+    const size_t pixel_count = static_cast<size_t>(rows) * cols;
+    int blank = 0;
+    for (int n = 0; n < nb_imgs; ++n) {
+        const float* frame = imgs + static_cast<size_t>(n) * pixel_count;
+        double largest = 0.0;
+        for (size_t i = 0; i < pixel_count; ++i) largest = std::max(largest, static_cast<double>(frame[i]));
+        if (largest <= 0.0) largest = 1.0;
+        const uint8_t first = static_cast<uint8_t>(frame[0] / static_cast<float>(largest) * 100.0f);
+        bool same = true;
+        for (size_t i = 1; i < pixel_count && same; ++i)
+            same = static_cast<uint8_t>(frame[i] / static_cast<float>(largest) * 100.0f) == first;
+        if (same) ++blank;
+    }
+    return blank;
+}
+
+bool run(const std::string& input_video_path,
          const std::string& output_path,
          int window_size,
          float threshold,
          int shift,
          bool verbose,
-         const std::string& ext_imgs_path,
-         int batch_size, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+         int batch_size,
          int first_frame,
-         int num_frames)
+         int num_frames,
+         double psf_sigma,
+         bool* interferometric_out)
 {
+    // The user gives the PSF width (1 standard deviation, in pixels); the sliding window is set from it.
+    // If only window_size is given, the PSF width follows the window as before ((window_size / 2) / 2).
+    if (psf_sigma <= 0.0 && window_size <= 0) psf_sigma = DEFAULT_PSF_SIGMA;
+    if (!(psf_sigma <= MAX_PSF_SIGMA)) {
+        std::cerr << "Invalid PSF width '" << psf_sigma << "': the PSF width must be a number of pixels above 0 and at most "
+                  << MAX_PSF_SIGMA << " (for example 1.0)." << std::endl;
+        return false;
+    }
+    if (psf_sigma > 0.0) window_size = window_from_psf_sigma(psf_sigma);
+
     try { // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
         std::filesystem::create_directories(output_path);
     } catch (const std::filesystem::filesystem_error& e) {
         std::cerr << "ERROR: Cannot create output directory '" << output_path << "': " << e.what() << std::endl;
         return false;
     } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
+    keep_large_blocks_out_of_the_pools();
+#ifdef _OPENMP
+    {
+        // The worker threads are started now, while the memory is free. When they cannot be started later, in the
+        // middle of a batch, the threading library ends the program by itself.
+        int started = 0;
+        #pragma omp parallel reduction(+:started)
+        started += 1;
+        (void)started;
+    }
+#endif
+    // GPU detection: always use GPU if available (FREETRACE_FORCE_CPU in the environment forces the CPU, for
+    // comparison testing). The card is looked for, and its runtime started, BEFORE the video is read: the runtime
+    // takes memory of the computer too (about 100 MB), and it ends the program by itself when it cannot get it.
+    bool card_found = false;
+    if (!std::getenv("FREETRACE_FORCE_CPU")) {
+        card_found = gpu::is_available();
+        if (card_found) gpu::warm_up();
+    }
+
     int nb_frames, height, width;
-    NormalizationParams norm_params; // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
-    auto images = read_image(input_video_path, nb_frames, height, width, &norm_params); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+    NormalizationParams norm_params;
+    auto images = read_image(input_video_path, nb_frames, height, width, &norm_params);
     if (images.empty()) {
         std::cerr << "Failed to read: " << input_video_path << std::endl;
         return false;
     }
 
-    // GPU detection: always use GPU if available // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
-    USE_GPU = gpu::is_available();
-    // TEMP: allow forcing CPU via env var for comparison testing
-    if (std::getenv("FREETRACE_FORCE_CPU")) USE_GPU = false;
+    // A video that holds negative values is taken as an interferometric video (see above).
+    const bool interferometric = norm_params.s_min < 0.0f || norm_params.has_negative;
+    if (interferometric_out) *interferometric_out = interferometric;
+    if (interferometric)
+        std::cerr << "This video holds negative values: it is taken as an interferometric video. Bright and dark spots "
+                     "are localized: the localization runs twice, on the frames as they are and on the frames with "
+                     "their sign flipped." << std::endl;
+
+    USE_GPU = card_found;
     if (verbose) {
         std::cout << "Loaded " << nb_frames << " frames (" << height << "x" << width << ")" << std::endl;
         if (USE_GPU) {
@@ -1966,12 +2594,51 @@ bool run(const std::string& input_video_path, // Modified by Claude (claude-opus
                       << " only (video normalised as a whole)." << std::endl;
     }
 
-    // Batch size — use parameter if given, otherwise compute dynamically // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
-    int div_q;
+    // Batch size — use parameter if given, otherwise compute dynamically
+    int div_q = 1;
+    int index_limit_frames = 500;
     int ws2 = window_size * window_size;
-    if (batch_size > 0) {
-        div_q = batch_size;
-    } else if (USE_GPU) { // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+    // The window really used (params_gen makes it odd and at least 5): for the memory estimate and the messages.
+    int w_eff = std::max(5, window_size);
+    if (w_eff % 2 == 0) w_eff += 1;
+    const int step_est = std::max(1, shift);
+    const double crops_est = static_cast<double>((height + step_est - 1) / step_est) * static_cast<double>((width + step_est - 1) / step_est);
+    const double frame_pixels = static_cast<double>(height) * static_cast<double>(width);
+    // RAM that one frame of a step needs, and what the run needs besides (see the constants at the top of the file).
+    const double ram_frame = MEMORY_WINDOW_COPIES * crops_est * w_eff * w_eff * sizeof(float) + MEMORY_FRAME_BYTES_PER_PIXEL * frame_pixels;
+    const double ram_fixed = MEMORY_FIXED_BYTES_PER_PIXEL * frame_pixels + MEMORY_FIXED_BYTES;
+    // How many frames of a step the free RAM holds now (below 1: not even one); very many when it cannot be read.
+    auto frames_in_ram = [&](double& free_ram) {
+        free_ram = available_ram_bytes();
+        if (!(free_ram > 0.0)) return 1e9;
+        return (MEMORY_SAFETY * free_ram - ram_fixed) / ram_frame;
+    };
+    {
+        // The buffers of one batch are indexed with int: the windows (frames x crops x window area,
+        // one crop every `shift` pixels) and the padded images. Keep one batch below that limit,
+        // whatever batch size was asked for.
+        size_t crops = static_cast<size_t>((height + step_est - 1) / step_est) * static_cast<size_t>((width + step_est - 1) / step_est);
+        size_t pad = 4 * (static_cast<size_t>(w_eff) + 2);
+        size_t per_frame = std::max(crops * static_cast<size_t>(w_eff) * static_cast<size_t>(w_eff),
+                                    (static_cast<size_t>(height) + pad) * (static_cast<size_t>(width) + pad));
+        size_t limit = static_cast<size_t>(std::numeric_limits<int>::max()) - 1024;   // margin for the GPU launch arithmetic
+        if (per_frame > limit) {
+            std::cerr << "ERROR: one frame of " << height << " x " << width << " pixels with a " << w_eff << " x " << w_eff
+                      << " window is too large to process. Use a smaller PSF width / window or crop the video." << std::endl;
+            return false;
+        }
+        index_limit_frames = static_cast<int>(std::min<size_t>(limit / per_frame, 500));
+    }
+    // The usual number of frames per step on the CPU, within the three limits: 500, the index range, the free RAM.
+    auto cpu_step = [&]() {
+        int n = std::min(50, static_cast<int>(2.7 * 4194304.0 / height / width * (49.0 / ws2)));
+        if (batch_size > 0) n = batch_size;
+        double free_ram = 0.0;
+        const double fit = frames_in_ram(free_ram);
+        if (static_cast<double>(n) > fit) n = static_cast<int>(fit);
+        return std::clamp(std::min(n, index_limit_frames), 1, 500);
+    };
+    if (USE_GPU) {
         // Estimate GPU memory per frame: ext_imgs + crops (dominant) + background raw imgs
         int ext_est = window_size;
         int ext_h = height + ext_est, ext_w = width + ext_est;
@@ -1979,80 +2646,123 @@ bool run(const std::string& input_video_path, // Modified by Claude (claude-opus
         size_t per_frame_crop = (size_t)nb_crops_est * ws2 * sizeof(float);
         size_t per_frame_ext = (size_t)ext_h * ext_w * sizeof(float);
         size_t per_frame_bg = (size_t)height * width * sizeof(float);
-        size_t per_frame = per_frame_crop + per_frame_ext + per_frame_bg;
-        size_t free_mem = gpu::get_gpu_free_mem_bytes();
-        div_q = static_cast<int>(0.7 * free_mem / per_frame);
-    } else {
-        div_q = std::min(50, static_cast<int>(2.7 * 4194304.0 / height / width * (49.0 / ws2)));
+        size_t per_frame_noise = 2 * (size_t)nb_crops_est * sizeof(float);   // two values of every sliding window for the likelihood
+        size_t per_frame = per_frame_crop + per_frame_ext + per_frame_bg + per_frame_noise;
+        double free_mem = static_cast<double>(gpu::get_gpu_free_mem_bytes());
+        memory_from_environment("FREETRACE_AVAILABLE_VRAM_MB", free_mem);
+        const double on_card = MEMORY_SAFETY * free_mem / static_cast<double>(per_frame);
+        if (on_card < 1.0) {
+            // Not even one frame fits on the card: the CPU does the same work, more slowly.
+            const auto card_text = two_sizes(per_frame / MEMORY_SAFETY, free_mem);
+            std::cerr << "Not enough graphics-card memory to localize one frame of " << height << " x " << width << " pixels with a "
+                      << w_eff << " x " << w_eff << " window (about " << card_text.first
+                      << " of free memory needed on the card, " << card_text.second << " free): the localization runs on the CPU instead."
+                      << std::endl;
+            USE_GPU = false;
+        } else {
+            div_q = static_cast<int>(std::min(on_card, 500.0));
+        }
     }
-    div_q = std::clamp(div_q, 1, 500); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+    if (!USE_GPU) div_q = std::min(50, static_cast<int>(2.7 * 4194304.0 / height / width * (49.0 / ws2)));
+    if (batch_size > 0) div_q = batch_size;
+    div_q = std::clamp(div_q, 1, 500);
+    {
+        // No more frames at once than the free RAM holds: on both paths the sliding windows of a batch are kept in
+        // the RAM (for the fit), so a large graphics card does not make a large batch possible by itself.
+        double free_ram = 0.0;
+        const double fit = frames_in_ram(free_ram);
+        if (fit < 1.0) {
+            std::cerr << "ERROR: Not enough memory (RAM) to localize this video: one frame of " << height << " x " << width
+                      << " pixels with a " << w_eff << " x " << w_eff << " window needs about "
+                      << need_and_free((ram_frame + ram_fixed) / MEMORY_SAFETY, free_ram)
+                      << ". Use a smaller PSF width, crop the video, or close other programs." << std::endl;
+            return false;
+        }
+        if (static_cast<double>(div_q) > fit) {
+            if (batch_size > 0)
+                std::cerr << batch_size << " frames per step do not fit in the free memory: " << static_cast<int>(fit)
+                          << " frame(s) per step are used." << std::endl;
+            div_q = static_cast<int>(fit);
+        }
+    }
+    div_q = std::max(1, std::min(div_q, index_limit_frames));
 
     if (verbose)
         std::cout << "Batch size: " << div_q << std::endl;
 
-    // Process in batches, matching Python's batch loop
-    LocalizationResult result;
+    // Process in batches, matching Python's batch loop. An ordinary video goes through the detection and the fit
+    // once. An interferometric video goes through them twice: as it is (bright spots) and with the sign of its
+    // frames flipped (dark spots).
+    const int nb_sweeps = interferometric ? 2 : 1;
+    std::vector<LocalizationResult> found(nb_sweeps);
+    int frame_size = height * width;
+    int nb_blank = 0;       // frames that hold the same value in every pixel (counted once, in the first sweep)
+
+    for (int sweep_index = 0; sweep_index < nb_sweeps; ++sweep_index) {
+    const bool dark = (sweep_index == 1);
+    LocalizationResult& result = found[sweep_index];
     result.coords.resize(nb_frames);
     result.pdfs.resize(nb_frames);
     result.infos.resize(nb_frames);
 
-    // Compute extend for ext_imgs loading // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    std::vector<WinParams> tmp_single, tmp_multi;
-    std::vector<float> tmp_sr, tmp_mr;
-    params_gen(window_size, tmp_single, tmp_sr, tmp_multi, tmp_mr);
-    int extend = tmp_multi.back().w * 4; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    int ext_rows = height + extend;
-    int ext_cols = width + extend;
-
-    // Load pre-computed extended images if path provided // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    std::vector<float> loaded_ext_imgs;
-    if (!ext_imgs_path.empty()) {
-        std::ifstream efile(ext_imgs_path, std::ios::binary); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-        if (!efile.is_open()) {
-            std::cerr << "Failed to open ext_imgs: " << ext_imgs_path << std::endl;
-            return false;
-        }
-        efile.seekg(0, std::ios::end);
-        size_t file_size = efile.tellg(); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-        efile.seekg(0, std::ios::beg);
-        loaded_ext_imgs.resize(file_size / sizeof(float));
-        efile.read(reinterpret_cast<char*>(loaded_ext_imgs.data()), file_size); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-        if (verbose)
-            std::cout << "Loaded ext_imgs: " << loaded_ext_imgs.size() << " floats from " << ext_imgs_path << std::endl;
-    }
-
-    int frame_size = height * width;
-    int ext_frame_size = ext_rows * ext_cols;
-
-    // Create a persistent RNG (seed=42) that carries state across batches, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
-    // matching Python which calls add_block_noise once for all frames.
+    // Create a persistent RNG (seed=42) that carries state across batches,
+    // matching Python which calls add_block_noise once for all frames. Every sweep starts from the same seed.
     NumpyRNG batch_rng(42);
 
-    for (int batch_start = 0; batch_start < nb_frames; batch_start += div_q) {
+    for (int batch_start = 0; batch_start < nb_frames; ) {
         int batch_end = std::min(batch_start + div_q, nb_frames);
         int batch_n = batch_end - batch_start;
 
-        // Progress output for GUI parsing  // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
-        int loc_pct = static_cast<int>(100.0 * batch_end / nb_frames);
-        std::cerr << "PROGRESS:" << loc_pct << ":Localizing frame " << batch_start << "-" << batch_end << " / " << nb_frames << std::endl;
+        // Progress output for GUI parsing
+        int loc_pct = static_cast<int>(100.0 * (static_cast<double>(sweep_index) * nb_frames + batch_end)
+                                       / (static_cast<double>(nb_frames) * nb_sweeps));
+        std::cerr << "PROGRESS:" << loc_pct << ":Localizing frame " << (batch_start + 1) << "-" << batch_end << " / " << nb_frames << std::endl;
 
         LocalizationResult batch_result;
 
-        if (!ext_imgs_path.empty()) {
-            // Use pre-computed extended images
-            std::vector<float> batch_ext(batch_n * ext_frame_size);
-            for (int i = 0; i < batch_n * ext_frame_size; ++i)
-                batch_ext[i] = loaded_ext_imgs[batch_start * ext_frame_size + i];
-            batch_result = localize_from_ext(batch_ext, batch_n, height, width,
-                                             ext_rows, ext_cols, window_size, threshold, shift, extend);
-        } else {
-            // Normal path: pass persistent RNG so noise sequence is continuous across batches
-            std::vector<float> batch_imgs(batch_n * frame_size);
-            for (int i = 0; i < batch_n * frame_size; ++i)
-                batch_imgs[i] = images[batch_start * frame_size + i];
+        try {
+            // the persistent RNG keeps the noise sequence continuous across batches
+            std::vector<float> batch_imgs(static_cast<size_t>(batch_n) * frame_size);
+            if (dark) {
+                // the frames with their sign flipped (they are scaled to 0..1, so 1 - frame is on the same scale)
+                for (int i = 0; i < batch_n * frame_size; ++i)
+                    batch_imgs[i] = 1.0f - images[batch_start * frame_size + i];
+            } else {
+                for (int i = 0; i < batch_n * frame_size; ++i)
+                    batch_imgs[i] = images[batch_start * frame_size + i];
+            }
             batch_result = localize(batch_imgs, batch_n, height, width,
                                      window_size, threshold, shift, /*deflation_loop_backward=*/0,
-                                     &batch_rng);
+                                     &batch_rng, psf_sigma);
+        } catch (const std::bad_alloc&) {
+            // The memory ran out although the estimate said it would hold: half the frames of this step, then the
+            // CPU, and only then give up.
+            release_freed_memory();
+            if (batch_n > 1) {
+                div_q = std::max(1, batch_n / 2);
+                std::cerr << "Not enough memory for " << batch_n << " frames at once: going on with " << div_q << " frame(s) per step." << std::endl;
+                continue;
+            }
+            if (USE_GPU) {
+                USE_GPU = false;
+                div_q = cpu_step();
+                std::cerr << "Not enough memory for one frame with the graphics card: going on with the CPU, "
+                          << div_q << " frame(s) per step." << std::endl;
+                continue;
+            }
+            std::cerr << "ERROR: Not enough memory (RAM) to localize this video: the memory ran out while one frame of " << height
+                      << " x " << width << " pixels with a " << w_eff << " x " << w_eff
+                      << " window was worked on. Use a smaller PSF width, crop the video, or close other programs." << std::endl;
+            return false;
+        } catch (const gpu::CardError& error) {
+            // The card or its driver failed for another reason than its memory: the CPU does the same work.
+            if (!USE_GPU) throw;
+            release_freed_memory();
+            USE_GPU = false;
+            div_q = cpu_step();
+            std::cerr << "The graphics card reported an error (" << error.what() << "): going on with the CPU, "
+                      << div_q << " frame(s) per step." << std::endl;
+            continue;
         }
 
         // Merge results with correct frame offset
@@ -2062,9 +2772,41 @@ bool run(const std::string& input_video_path, // Modified by Claude (claude-opus
             result.pdfs[global_frame] = std::move(batch_result.pdfs[i]);
             result.infos[global_frame] = std::move(batch_result.infos[i]);
         }
-    } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
+        if (!dark)
+            nb_blank += count_blank_frames(images.data() + static_cast<size_t>(batch_start) * frame_size, batch_n, height, width);
+        batch_start = batch_end;
+        release_freed_memory();
+    }
+    if (dark) dark_spots_to_original(result);
+    }   // sweeps
 
-    if (verbose) std::cerr << std::endl; // end progress line // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+    // The spots of the two sweeps in one list per frame (bright ones first), after the two post-processing steps.
+    LocalizationResult result = std::move(found[0]);
+    if (interferometric) {
+        size_t nb_bright = 0, nb_dark = 0;
+        for (int f = 0; f < nb_frames; ++f) {
+            nb_bright += result.coords[f].size();
+            nb_dark += found[1].coords[f].size();
+            result.coords[f].insert(result.coords[f].end(), found[1].coords[f].begin(), found[1].coords[f].end());
+            result.infos[f].insert(result.infos[f].end(), found[1].infos[f].begin(), found[1].infos[f].end());
+            for (auto& pdf : found[1].pdfs[f]) result.pdfs[f].push_back(std::move(pdf));
+        }
+        // the PSF width of the detection's template: the one given, or the one that goes with the window
+        const double psf_of_template = psf_sigma > 0.0 ? psf_sigma : (w_eff / 2) / 2.0;
+        const int nb_shadows = remove_shadows(result, images, height, width, w_eff, psf_of_template, SHADOW_SHARE,
+                                              SHADOW_CLEAR);
+        const int nb_unsupported = median_check(result, images, height, width, w_eff, psf_of_template,
+                                                static_cast<double>(threshold), MEDIAN_SHARE);
+        std::cerr << "Interferometric video: " << nb_bright << " bright and " << nb_dark << " dark spots found; " << nb_shadows
+                  << " of them taken out as shadows of stronger spots of the other sign, " << nb_unsupported
+                  << " by the median check." << std::endl;
+    }
+    found.clear();
+    if (nb_blank > 0)
+        std::cerr << nb_blank << " frame(s) hold (almost) the same value in every pixel (blank frames?): nothing is "
+                  << "localized in them." << std::endl;
+
+    if (verbose) std::cerr << std::endl; // end progress line
 
     // Count total detections
     int total = 0;
@@ -2074,34 +2816,48 @@ bool run(const std::string& input_video_path, // Modified by Claude (claude-opus
         std::cout << "Localization complete: " << total << " detections across "
                   << nb_frames << " frames." << std::endl;
 
-    // Write output // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
+    // Write output
     auto last_sep = input_video_path.find_last_of("/\\");
     std::string vid_fname = (last_sep != std::string::npos)
         ? input_video_path.substr(last_sep + 1) : input_video_path;
+    // Strip known extensions: .tif, .tiff, .nd2. Only the NAME OF THE VIDEO is cut (as build_loc_csv_path() of
+    // main.cpp does, which the tracking uses to find this file): the output folder may hold ".tif" or ".nd2" in its
+    // own path, and cutting there sent the file elsewhere.
+    auto tif_pos = vid_fname.find(".tif");
+    if (tif_pos != std::string::npos) vid_fname = vid_fname.substr(0, tif_pos);
+    auto nd2_pos = vid_fname.find(".nd2");
+    if (nd2_pos != std::string::npos) vid_fname = vid_fname.substr(0, nd2_pos);
 #ifdef _WIN32
     std::string loc_output = output_path + "\\" + vid_fname;
 #else
     std::string loc_output = output_path + "/" + vid_fname;
-#endif // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
-    // Strip known extensions: .tif, .tiff, .nd2 // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
-    auto tif_pos = loc_output.find(".tif");
-    if (tif_pos != std::string::npos) loc_output = loc_output.substr(0, tif_pos);
-    auto nd2_pos = loc_output.find(".nd2");
-    if (nd2_pos != std::string::npos) loc_output = loc_output.substr(0, nd2_pos); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+#endif
 
     // Compute per-spot local background statistics. // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
     // imgs is in normalised pixel space; norm_params (captured in read_image) lets us
     // de-normalise per-spot results back to raw ADU. Pure additive — only fills
     // LocalizationResult.bg_stats; does not modify coords/pdfs/infos used by tracking.
-    compute_background_stats(result, images, nb_frames, height, width, norm_params);
+    try {
+        compute_background_stats(result, images, nb_frames, height, width, norm_params);
+    } catch (const std::bad_alloc&) {
+        // Three optional columns: the localization itself is complete and is written without them.
+        result.bg_stats.clear();
+        std::cerr << "Not enough memory (RAM) for the background values of the spots: the columns bg_median, bg_var and "
+                     "integrated_flux are written as nan. The localization itself is complete." << std::endl;
+    }
 
-    if (!write_localization_csv(loc_output, result, frame_offset)) {
+    if (!write_localization_csv(loc_output, result, frame_offset, &norm_params)) {
         return false;
     }
-    make_loc_depth_image(loc_output, result, /*multiplier=*/4, /*winsize=*/window_size, /*resolution=*/2);
+    bool density_written = false;
+    try {
+        density_written = make_loc_depth_image(loc_output, result, /*multiplier=*/4, /*winsize=*/window_size, /*resolution=*/2);
+    } catch (const std::bad_alloc&) {
+        std::cerr << "The density image was not drawn: not enough memory (RAM). The localization itself is complete." << std::endl;
+    }
 
     if (verbose)
-        std::cout << "Written to " << loc_output << "_loc.csv and _loc_2d_density.png" << std::endl;
+        std::cout << "Written to " << loc_output << "_loc.csv" << (density_written ? " and _loc_2d_density.png" : "") << std::endl;
 
     return true; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
@@ -2125,42 +2881,71 @@ static void hot_colormap(float t, uint8_t& r, uint8_t& g, uint8_t& b) {
     b = static_cast<uint8_t>(bf * 255.0f);
 }
 
-#ifdef USE_LIBPNG // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
+// The picture is written row by row: row(y, buffer) fills the width x 3 bytes (red, green, blue) of row y.
+#ifdef USE_LIBPNG
 #include <png.h>
-static bool write_png(const std::string& path, const uint8_t* data, int width, int height) {
+template <typename Row>
+static bool write_png(const std::string& path, int width, int height, Row row) {
+    std::vector<uint8_t> buffer(static_cast<size_t>(width) * 3);
     FILE* fp = fopen(path.c_str(), "wb");
     if (!fp) return false;
+    // A picture that cannot be written in full is taken away again: half a file opens in no viewer.
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    png_infop info = png_create_info_struct(png);
-    if (setjmp(png_jmpbuf(png))) { fclose(fp); return false; }
+    png_infop info = png ? png_create_info_struct(png) : nullptr;
+    if (!png || !info) {
+        if (png) png_destroy_write_struct(&png, nullptr);
+        fclose(fp);
+        std::remove(path.c_str());
+        return false;
+    }
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_write_struct(&png, &info);
+        fclose(fp);
+        std::remove(path.c_str());
+        return false;
+    }
     png_init_io(png, fp);
     png_set_IHDR(png, info, width, height, 8, PNG_COLOR_TYPE_RGB,
                  PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     png_write_info(png, info);
-    for (int y = 0; y < height; ++y)
-        png_write_row(png, data + y * width * 3);
+    for (int y = 0; y < height; ++y) {
+        row(y, buffer.data());
+        png_write_row(png, buffer.data());
+    }
     png_write_end(png, nullptr);
     png_destroy_write_struct(&png, &info);
-    fclose(fp);
-    return true;
+    const bool closed = (fclose(fp) == 0);      // the last bytes go to the drive here
+    if (!closed) std::remove(path.c_str());
+    return closed;
 }
-#else // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
+#else
 // Fallback: write PPM (no dependencies)
-static bool write_png(const std::string& path, const uint8_t* data, int width, int height) {
+template <typename Row>
+static bool write_png(const std::string& path, int width, int height, Row row) {
     std::string ppm_path = path.substr(0, path.rfind('.')) + ".ppm";
     std::ofstream f(ppm_path, std::ios::binary);
     if (!f.is_open()) return false;
     f << "P6\n" << width << " " << height << "\n255\n";
-    f.write(reinterpret_cast<const char*>(data), width * height * 3);
+    std::vector<uint8_t> buffer(static_cast<size_t>(width) * 3);
+    for (int y = 0; y < height; ++y) {
+        row(y, buffer.data());
+        f.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+    }
     return true;
 }
-#endif // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
+#endif
 
-void make_loc_depth_image( // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
+// Returns true when the picture was written.
+bool make_loc_depth_image(
     const std::string& output_path,
     const LocalizationResult& result,
     int multiplier, int winsize, int resolution
 ) {
+    // The picture of an earlier run in the same folder must not stay beside the new localization file when no new
+    // picture is drawn (no localization, too little memory, nothing to show): it is taken away first of all.
+    const std::string png_path = output_path + "_loc_2d_density.png";
+    std::remove(png_path.c_str());
+
     resolution = std::max(1, std::min(3, resolution));
     if (multiplier % 2 == 1) multiplier -= 1;
     winsize += multiplier * resolution;
@@ -2176,7 +2961,7 @@ void make_loc_depth_image( // Modified by Claude (claude-opus-4-6, Anthropic AI)
         for (auto& c : frame_coords)
             all_coords.push_back(c);
 
-    if (all_coords.empty()) return;
+    if (all_coords.empty()) return false;
 
     // In Python: coords are [row, col, z], CSV writes x=col, y=row
     // all_coords[i] = {row, col, z} from result.coords
@@ -2208,8 +2993,21 @@ void make_loc_depth_image( // Modified by Claude (claude-opus-4-6, Anthropic AI)
         }
     }
 
-    // Accumulate density // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    std::vector<float> image(img_h * img_w, 0.0f);
+    // The image takes 4 bytes per pixel, and as much again while its 99.5 % quantile is looked for: it is not drawn
+    // when the free RAM cannot hold that (the localization is already written).
+    const size_t img_pixels = static_cast<size_t>(std::max(img_h, 0)) * static_cast<size_t>(std::max(img_w, 0));
+    {
+        const double need = static_cast<double>(img_pixels) * MEMORY_DENSITY_BYTES_PER_PIXEL / MEMORY_SAFETY;
+        const double free_ram = available_ram_bytes();
+        if (free_ram > 0.0 && need > free_ram) {
+            std::cerr << "The density image (" << png_path << ") was not drawn: it needs about "
+                      << need_and_free(need, free_ram) << " (RAM). The localization itself is complete." << std::endl;
+            return false;
+        }
+    }
+
+    // Accumulate density
+    std::vector<float> image(img_pixels, 0.0f);
     int margin_half = static_cast<int>(margin_pixel) / 2;
 
     for (auto& c : all_coords) {
@@ -2224,16 +3022,21 @@ void make_loc_depth_image( // Modified by Claude (claude-opus-4-6, Anthropic AI)
             for (int ci = 0; ci < winsize; ++ci) {
                 int ic = col - half + ci;
                 if (ic < 0 || ic >= img_w) continue;
-                image[ir * img_w + ic] += templ[ri * winsize + ci];
+                image[static_cast<size_t>(ir) * img_w + ic] += templ[ri * winsize + ci];
             }
         }
     }
 
-    // Normalize: quantile over ALL pixels (including zeros), matching Python np.quantile // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    std::vector<float> sorted_vals(image.begin(), image.end());
-    std::sort(sorted_vals.begin(), sorted_vals.end());
-    float img_max = sorted_vals[static_cast<int>(sorted_vals.size() * 0.995)];
-    if (img_max <= 0.0f) return;
+    // Normalize: quantile over ALL pixels (including zeros), matching Python np.quantile. Only the value at that
+    // rank is needed, so the copy is not sorted in full, and it is given back before the picture is made.
+    float img_max = 0.0f;
+    {
+        std::vector<float> ranked(image.begin(), image.end());
+        const size_t rank = std::min(ranked.size() - 1, static_cast<size_t>(static_cast<double>(ranked.size()) * 0.995));
+        std::nth_element(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(rank), ranked.end());
+        img_max = ranked[rank];
+    }
+    if (img_max <= 0.0f) return false;
 
     for (auto& v : image)
         v = std::min(v, img_max);
@@ -2241,13 +3044,15 @@ void make_loc_depth_image( // Modified by Claude (claude-opus-4-6, Anthropic AI)
     if (global_max > 0.0f)
         for (auto& v : image) v /= global_max;
 
-    // Apply colormap and write PNG // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    std::vector<uint8_t> rgb(img_h * img_w * 3);
-    for (int i = 0; i < img_h * img_w; ++i)
-        hot_colormap(image[i], rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
-
-    std::string png_path = output_path + "_loc_2d_density.png";
-    write_png(png_path, rgb.data(), img_w, img_h);
+    // Apply colormap and write PNG, one row at a time
+    const bool written = write_png(png_path, img_w, img_h, [&](int y, uint8_t* out) {
+        const float* values = image.data() + static_cast<size_t>(y) * img_w;
+        for (int x = 0; x < img_w; ++x)
+            hot_colormap(values[x], out[x * 3], out[x * 3 + 1], out[x * 3 + 2]);
+    });
+    if (!written)
+        std::cerr << "The density image (" << png_path << ") could not be written. The localization itself is complete." << std::endl;
+    return written;
 }
 
 } // namespace freetrace

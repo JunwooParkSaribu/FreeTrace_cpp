@@ -63,4 +63,11 @@ std::vector<float> predict_k_nn_batch(const NNModels& models,
                                       const std::vector<std::vector<float>>& xs_batch,
                                       const std::vector<std::vector<float>>& ys_batch);
 
+// A prediction that fails (the runtime reports an error, mostly because the memory ran out) leaves the default value
+// in its place (alpha 1, K 0.5). Such values are not results: the tracking asks here whether a prediction failed,
+// and stops with a message when one did. (The predict functions are called from one thread.)
+int nn_failed_predictions();                  // failed predictions since the last nn_reset_failures()
+const std::string& nn_first_failure();        // what the first of them reported
+void nn_reset_failures();
+
 } // namespace freetrace // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13

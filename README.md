@@ -48,7 +48,7 @@ This project started to estimate how GPT-like / Claude-like models can do code s
 
 ### Options
 
-**Localization:** `--window N` (default: 7), `--threshold F` (default: 1.0), `--shift N` (default: 1), `--cpu` (force CPU mode)
+**Localization:** `--psf-sigma F` (PSF width: standard deviation of a spot in pixels, default: 1.0; the sliding window is set from it, 2*ceil(3*F)+1 pixels), `--threshold F` (default: 1.0), `--shift N` (default: 1), `--batch-size N`, `--cpu` (force CPU mode). `--window N` is still accepted when `--psf-sigma` is not given: the PSF width then follows the window, (N/2)/2, as in earlier versions.
 
 **Tracking:** `--depth N` (default: 3), `--cutoff N` (default: 3), `--jump F` (default: auto), `--tiff PATH`, `--no-fbm` (disable NN, fixed alpha/K), `--postprocess`, `--quiet`
 
@@ -63,12 +63,14 @@ This project started to estimate how GPT-like / Claude-like models can do code s
 
 ### Outputs
 
-- `{name}_loc.csv` — localization CSV (columns: `frame, x, y, z, xvar, yvar, rho, norm_cst, intensity, window_size`)
+- `{name}_loc.csv` — localization CSV (columns: `frame, x, y, z, xvar, yvar, rho, intensity, window_size, bg_median, bg_var, integrated_flux, amp, bg_fit, noise_sd`). From the sub-pixel fit, in camera units: `intensity` = peak of the spot (amplitude + background), `amp` = amplitude of the fitted Gaussian, `bg_fit` = background under the spot, `noise_sd` = standard deviation of the noise. Up to version 1.6.3 the file had a column `norm_cst` (the amplitude) and no `amp`, `bg_fit`, `noise_sd`, and `intensity` was the centre pixel of the fitted model; both were in the units of the normalised frame, so `intensity` of a new file is not comparable with that of an older one. (A build that reads TIFF through OpenCV instead of libtiff does not know the raw scale of the frames and writes these four columns in the units of the normalised frame, with a warning.)
 - `{name}_loc_2d_density.png` — particle density image
 - `{name}_traces.csv` — trajectory CSV
 - `{name}_traces.png` — trajectory visualization
 - `{name}_diffusion.csv` — H and K per trajectory (fBm mode only)
 - `{name}_diffusion_distribution.png` — H-K distribution plot (fBm mode only)
+
+**Interferometric videos.** A video that holds negative values is taken as an interferometric video: noise around zero, spots that are bright or dark. Its bright and its dark spots are localized: the detection and the fit run twice, on the frames as they are and on the frames with their sign flipped, so the localization takes about twice as long. A dark spot has a negative `amp`, and its `intensity` is negative on a background near zero. Around a strong spot the detection also sees weak spots of the opposite sign (shadows); they are taken out: a spot that has a stronger spot of the other sign near it is kept only when its own Gaussian is still found at its place after the stronger spots around it have been subtracted from the frame (at least half of its fitted amplitude, or at least 12 standard errors). Every spot is then asked once more, with a base that nothing beside it can move (the median check): the height of the PSF at its place, read against the median of the pixels around it instead of the mean of its window, must be at least half of the weakest height the detection takes at the threshold of the run. This also takes out spots seen only because of a step of the background or of a spot that was itself not localized. The log gives the number of spots taken out by each of the two steps. For such a video `{name}_traces.csv` gets a last column `intensity`: the `intensity` of the localization of every point of a trajectory. In tracking-only mode the video given with `--tiff` decides whether the column is written (TIFF); without it, a negative `amp` in the localization file does.
 
 ### As a library
 
@@ -77,7 +79,9 @@ This project started to estimate how GPT-like / Claude-like models can do code s
 #include "tracking.h"
 
 // Localization
-freetrace::run("input.tiff", "output_dir/", /*window_size=*/7, /*threshold=*/1.0f, /*shift=*/1, /*verbose=*/true);
+// PSF width 1.0 px (last argument); window_size 0 = derived from the PSF width
+freetrace::run("input.tiff", "output_dir/", /*window_size=*/0, /*threshold=*/1.0f, /*shift=*/1, /*verbose=*/true,
+               /*batch_size=*/0, /*first_frame=*/1, /*num_frames=*/0, /*psf_sigma=*/1.0);
 
 // Tracking (defaults: depth=3, cutoff=3, jump=auto, fBm=ON)
 freetrace::TrackingConfig config;
@@ -110,7 +114,7 @@ The GUI automatically finds the `freetrace` binary in the same directory, `build
 
 FreeTrace localizes and tracks fluorescent particles in microscopy video data (TIFF stacks).
 
-**Localization:** Background estimation → sliding-window likelihood detection (Gaussian PSF) → NMS → sub-pixel Gaussian fitting (Guo's iterative weighted least-squares with Householder QR solver).
+**Localization:** Background estimation → sliding-window likelihood detection (Gaussian PSF; the fitted height of a spot is compared with the noise of the image, measured from the image itself: in blocks from the differences between neighbouring pixels, with one correction per frame for videos whose neighbouring pixels are linked) → NMS → sub-pixel fit (elliptical Gaussian on a flat background, least squares on the pixel values of the window, Levenberg–Marquardt).
 
 **Tracking:** Greedy segmentation → jump threshold estimation → directed graph construction → multi-hypothesis optimization (2^depth alternatives per subgraph) → fBm Cauchy cost with qt_99 abnormal detection → sliding-window forecast → trajectory visualization (libpng).
 
@@ -120,7 +124,7 @@ FreeTrace localizes and tracks fluorescent particles in microscopy video data (T
                          ┌─────────────────────────────────┐
                          │         LOCALIZATION            │
                          │                                 │
-  GPU available          │  background ──► crop ──► likelihood ──► NMS ──► Guo
+  GPU available          │  background ──► crop ──► likelihood ──► NMS ──► fit
   & no --cpu?  ──YES──►  │     [CUDA]       [CUDA]    [CUDA]      [CPU]   [CPU]
                │         │                                 │
                NO──────► │     [CPU]        [CPU]     [CPU]       [CPU]   [CPU]
@@ -293,7 +297,9 @@ FreeTrace_cpp/
 ├── CMakeLists.txt           # Build configuration
 ├── include/
 │   ├── image_pad.h          # Image2D, statistics, likelihood, cropping
-│   ├── regression.h         # Gaussian fitting (Guo algorithm)
+│   ├── regression.h         # Gaussian fitting used up to 1.6.3 (Guo algorithm)
+│   ├── psf_fit.h            # Sub-pixel fit of the spots (Gaussian + background)
+│   ├── noise_map.h          # Noise of the image for the detection
 │   ├── cost_function.h      # fBm Cauchy log-PDF cost function
 │   ├── localization.h       # Localization pipeline
 │   ├── tracking.h           # Tracking pipeline
@@ -302,7 +308,9 @@ FreeTrace_cpp/
 ├── src/
 │   ├── main.cpp             # CLI entry point
 │   ├── image_pad.cpp        # Image operations
-│   ├── regression.cpp       # Guo algorithm with 6x6 QR solver
+│   ├── regression.cpp       # Guo algorithm with 6x6 QR solver (fit used up to 1.6.3)
+│   ├── psf_fit.cpp          # Sub-pixel fit of the spots (Gaussian + background)
+│   ├── noise_map.cpp        # Noise of the image for the detection (measured in blocks)
 │   ├── cost_function.cpp    # Cost function for trajectory linking
 │   ├── localization.cpp     # Localization pipeline
 │   ├── tracking.cpp         # Tracking pipeline (~2900 lines)

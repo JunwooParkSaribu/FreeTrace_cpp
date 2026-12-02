@@ -78,13 +78,27 @@ struct TrackingConfig {
     int img_rows = 0; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11 (0 = auto from loc data)
     int img_cols = 0; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
     std::string tiff_path; // path to TIFF for image dimensions and output naming // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
+    // Interferometric video (a video that holds negative values): 1 = yes, 0 = no, -1 = not told by the caller. The
+    // tracking itself is the same; for such a video the traces file gets a last column 'intensity' (the fitted peak
+    // of every point, from the localization file; negative for a dark spot). With -1 the video counts as
+    // interferometric when the localization file holds a dark spot (a negative 'amp').
+    int interferometric = -1;
 };
+
+// The text of the 'intensity' column of a localization file: frame -> one entry per localization of that frame, in
+// the order of the file (the order of Localizations). Empty when the file has no such column.
+using LocIntensities = std::map<int, std::vector<std::string>>;
 
 // --- I/O --- // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
 Localizations read_localization_csv(const std::string& path, int nb_frames); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-void write_trajectory_csv(const std::string& path, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
+// holds_dark_spot (when given): set to true when a row has a negative 'amp'.
+LocIntensities read_localization_intensity(const std::string& path, bool* holds_dark_spot = nullptr);
+// (returns true when the file was written in full; a file that could not be finished is removed)
+// intensity (when given): the file gets a last column 'intensity', the entry of the localization of every point.
+bool write_trajectory_csv(const std::string& path,
                           const std::vector<TrajectoryObj>& trajectories,
-                          const Localizations& locs);
+                          const Localizations& locs,
+                          const LocIntensities* intensity = nullptr);
 
 // --- Distance --- // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
 double euclidean_displacement_single(const std::array<double,3>& a, const std::array<double,3>& b); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-12
@@ -198,7 +212,8 @@ std::vector<TrajectoryObj> forecast(const Localizations& locs, // Modified by Cl
                                    const TrackingConfig& config);
 
 // --- Trajectory visualization --- // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-void make_trajectory_image(const std::string& output_path, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
+// (returns true when the picture was written)
+bool make_trajectory_image(const std::string& output_path,
                            const std::vector<TrajectoryObj>& trajectories,
                            const Localizations& locs,
                            int img_rows, int img_cols);
@@ -208,13 +223,15 @@ std::vector<TrajectoryObj> post_processing(const std::vector<TrajectoryObj>& tra
                                             const Localizations& locs, int cutoff, bool verbose = false);
 
 // --- H-K (diffusion) output --- // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
-void write_hk_csv(const std::string& path, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
+// (returns true when the file was written in full; a file that could not be finished is removed)
+bool write_hk_csv(const std::string& path,
                   const std::vector<TrajectoryObj>& trajectories,
                   const Localizations& locs,
                   bool use_nn,
                   std::vector<double>& out_H,
                   std::vector<double>& out_K);
-void make_hk_distribution_image(const std::string& path, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
+// (returns true when the picture was written)
+bool make_hk_distribution_image(const std::string& path,
                                 const std::vector<double>& H_vals,
                                 const std::vector<double>& K_vals);
 

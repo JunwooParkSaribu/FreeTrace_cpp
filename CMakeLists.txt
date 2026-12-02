@@ -5,11 +5,11 @@ cmake_minimum_required(VERSION 3.18)
 include(CheckLanguage)
 check_language(CUDA)
 if(CMAKE_CUDA_COMPILER)
-    project(FreeTrace_cpp VERSION 1.6.3.0 LANGUAGES CXX CUDA)
+    project(FreeTrace_cpp VERSION 1.6.4.0 LANGUAGES CXX CUDA)
     set(USE_CUDA ON)
     message(STATUS "CUDA found: ${CMAKE_CUDA_COMPILER} — GPU acceleration enabled")
 else()
-    project(FreeTrace_cpp VERSION 1.6.3.0 LANGUAGES CXX)
+    project(FreeTrace_cpp VERSION 1.6.4.0 LANGUAGES CXX)
     set(USE_CUDA OFF)
     message(STATUS "CUDA not found — GPU acceleration disabled (CPU only)")
 endif() # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
@@ -73,6 +73,8 @@ set(CORE_SOURCES
     src/main.cpp
     src/image_pad.cpp
     src/regression.cpp
+    src/psf_fit.cpp
+    src/noise_map.cpp
     src/cost_function.cpp
     src/localization.cpp
     src/tracking.cpp
@@ -143,10 +145,12 @@ endif() # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16
 
 # Disable FP contraction (FMA fusion) for deterministic floating-point results // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
 # Without this, -O3 can produce different results across compilations
+# The sub-pixel fit (psf_fit.cpp) is compiled the same way: no fused multiply-add, so that the compiler does not
+# change the arithmetic of the fit from one machine to another. The same for the noise of the image (noise_map.cpp).
 if(MSVC)
-    set_source_files_properties(src/tracking.cpp PROPERTIES COMPILE_FLAGS "/fp:strict")
+    set_source_files_properties(src/tracking.cpp src/psf_fit.cpp src/noise_map.cpp PROPERTIES COMPILE_FLAGS "/fp:strict")
 else()
-    set_source_files_properties(src/tracking.cpp PROPERTIES COMPILE_FLAGS "-ffp-contract=off")
+    set_source_files_properties(src/tracking.cpp src/psf_fit.cpp src/noise_map.cpp PROPERTIES COMPILE_FLAGS "-ffp-contract=off")
 endif()
 
 # --- Link libraries ---

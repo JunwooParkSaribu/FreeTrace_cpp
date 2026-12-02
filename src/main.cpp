@@ -1,7 +1,12 @@
+#include <new>
 #include <iostream> // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
 #include <cstdio>
 #include <string>
 #include <cstring>
+#include <cmath>
+#include <cstdlib>
+#include <exception>
+#include <limits>
 #include <algorithm>
 #include <filesystem>
 #include <fstream> // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
@@ -37,6 +42,7 @@ static TrackingOpts parse_tracking_opts(int argc, char* argv[], int start_idx) {
         else if (std::strcmp(argv[i], "--init-alpha") == 0 && i + 1 < argc) opts.config.init_alpha = std::stof(argv[++i]);
         // Localization options (ignored here, parsed separately)
         else if (std::strcmp(argv[i], "--window") == 0 && i + 1 < argc) ++i;
+        else if (std::strcmp(argv[i], "--psf-sigma") == 0 && i + 1 < argc) ++i;
         else if (std::strcmp(argv[i], "--threshold") == 0 && i + 1 < argc) ++i;
         else if (std::strcmp(argv[i], "--shift") == 0 && i + 1 < argc) ++i;
         else if (std::strcmp(argv[i], "--batch-size") == 0 && i + 1 < argc) ++i; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
@@ -65,7 +71,7 @@ static void print_tracking_banner(const std::string& loc_csv, const std::string&
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
 
 static void print_usage() { // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
-    std::cout << "FreeTrace v1.6.3.0\n" // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
+    std::cout << "FreeTrace v1.6.4.0\n"
               << "Usage:\n"
               << "  Full pipeline (localization + tracking):\n"
               << "    freetrace <input> <output_dir> [options]\n"
@@ -80,14 +86,22 @@ static void print_usage() { // Modified by Claude (claude-opus-4-6, Anthropic AI
               << "    freetrace track <loc.csv> <output_dir> <nb_frames> [options]\n"
               << "\n"
               << "  Supported input formats: .tif, .tiff, .nd2\n"
+              << "  Interferometric videos: a video that holds negative values is taken as one. Its bright and\n"
+              << "        its dark spots are localized (a dark spot has a negative amp), and its traces file\n"
+              << "        gets a last column 'intensity'. In tracking-only mode the video given with --tiff\n"
+              << "        decides (TIFF); without it, a negative amp in the localization file does.\n"
               << "  Note: Old ND2 files (JPEG2000 format) are not supported.\n"
               << "        Use the Python version of FreeTrace for old ND2 files.\n"
               << "\n"
               << "  Localization options:\n"
-              << "    --window N       Window size (default: 7)\n"
+              << "    --psf-sigma F    PSF width: standard deviation of a spot in pixels (default: 1.0).\n"
+              << "                     The sliding window is set from it: 2*ceil(3*F)+1 pixels.\n"
+              << "    --window N       Window size, used only without --psf-sigma: the PSF width then\n"
+              << "                     follows the window, (N/2)/2, as in earlier versions.\n"
               << "    --threshold F    Detection threshold (default: 1.0)\n"
               << "    --shift N        Shift (default: 1)\n"
-              << "    --batch-size N   Batch size (default: auto, computed from available memory)\n" // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+              << "    --batch-size N   Frames per step (default and 0: auto, computed from available memory;\n"
+              << "                     default 100 in batch mode when --window is used)\n"
               << "    --first-frame N  First frame to localize, counted from 1 (localize mode only; default: 1)\n"
               << "    --num-frames N   Number of frames to localize (localize mode only; default: all).\n"
               << "                     The video is still read and normalised as a whole.\n"
@@ -97,7 +111,8 @@ static void print_usage() { // Modified by Claude (claude-opus-4-6, Anthropic AI
               << "    --depth N        Graph depth (default: 3)\n"
               << "    --cutoff N       Cutoff (default: 3)\n"
               << "    --jump F         Maximum jump distance in px (default: auto)\n"
-              << "    --tiff PATH      TIFF/ND2 file for image dimensions (tracking-only mode)\n"
+              << "    --tiff PATH      TIFF/ND2 file of the video (tracking-only mode): image dimensions, and\n"
+              << "                     whether the video is interferometric (TIFF)\n"
               << "    --no-fbm         Disable fBm mode (no NN, fixed alpha/K, no H-K output)\n"
               << "    --postprocess    Enable post-processing\n"
               << "    --quiet          Suppress status messages\n";
@@ -120,17 +135,53 @@ static std::string build_loc_csv_path(const std::string& input_path, const std::
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
 
 // Parse localization options from argv // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
-static void parse_loc_opts(int argc, char* argv[], int start_idx, int& window, float& threshold, int& shift, int& batch_size) { // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+static void parse_loc_opts(int argc, char* argv[], int start_idx, int& window, float& threshold, int& shift, int& batch_size, double& psf_sigma) {
     for (int i = start_idx; i < argc; i++) {
         if (std::strcmp(argv[i], "--window") == 0 && i + 1 < argc) window = std::stoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--psf-sigma") == 0 && i + 1 < argc) {
+            // the whole argument must be a number above 0 and at most MAX_PSF_SIGMA pixels
+            const char* text = argv[++i];
+            try {
+                size_t used = 0;
+                psf_sigma = std::stod(text, &used);
+                if (used != std::strlen(text)) psf_sigma = -1.0;
+            } catch (const std::exception&) {
+                psf_sigma = -1.0;
+            }
+            if (!(psf_sigma > 0.0) || !(psf_sigma <= freetrace::MAX_PSF_SIGMA)) {
+                std::cerr << "Invalid --psf-sigma '" << text << "': the PSF width must be a number of pixels above 0 and at most "
+                          << freetrace::MAX_PSF_SIGMA << " (for example 1.0)." << std::endl;
+                std::exit(1);
+            }
+        }
+        else if (std::strcmp(argv[i], "--psf-sigma") == 0) {
+            std::cerr << "Invalid --psf-sigma: the value is missing (for example --psf-sigma 1.0)." << std::endl;
+            std::exit(1);
+        }
         else if (std::strcmp(argv[i], "--threshold") == 0 && i + 1 < argc) threshold = std::stof(argv[++i]);
         else if (std::strcmp(argv[i], "--shift") == 0 && i + 1 < argc) shift = std::stoi(argv[++i]);
         else if (std::strcmp(argv[i], "--batch-size") == 0 && i + 1 < argc) batch_size = std::stoi(argv[++i]);
         // Skip tracking options (parsed by parse_tracking_opts)
     }
-} // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+    // The user gives the PSF width and the window is derived from it. With --window alone the PSF
+    // width follows the window as before; with neither, the default PSF width is used.
+    if (psf_sigma <= 0.0 && window <= 0) psf_sigma = freetrace::DEFAULT_PSF_SIGMA;
+    if (psf_sigma > 0.0) window = freetrace::window_from_psf_sigma(psf_sigma);
+}
 
-int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
+// One line telling which PSF width and window are used
+static void print_loc_settings(int window, float threshold, int shift, double psf_sigma) {
+    if (psf_sigma > 0.0)
+        std::cout << "  PSF sigma: " << psf_sigma << " px, Window: " << window;
+    else {
+        int w = std::max(5, window);       // the window actually used: at least 5 and odd
+        if (w % 2 == 0) w += 1;
+        std::cout << "  Window: " << w << " (PSF sigma " << (w / 2) / 2.0 << " px)";
+    }
+    std::cout << ", Threshold: " << threshold << ", Shift: " << shift << std::endl;
+}
+
+static int freetrace_main(int argc, char* argv[]) {
     // Force line-by-line flushing so GUI receives progress updates in real time  // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
     std::cout << std::unitbuf;
     std::cerr << std::unitbuf;
@@ -156,12 +207,27 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
         auto opts = parse_tracking_opts(argc, argv, 5);
         auto& config = opts.config;
 
-        if (!config.tiff_path.empty()) { // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
+        // the output folder is made now (as in the other modes), not found missing after the whole tracking
+        try {
+            std::filesystem::create_directories(output);
+        } catch (const std::filesystem::filesystem_error& e) {
+            std::cerr << "ERROR: Cannot create output directory '" << output << "': " << e.what() << std::endl;
+            return 1;
+        }
+
+        if (!config.tiff_path.empty()) {
+            // only the number of frames and the frame size are needed: the header is read, not the pixels
             int tiff_frames, tiff_h, tiff_w;
-            freetrace::read_image(config.tiff_path, tiff_frames, tiff_h, tiff_w);
+            if (!freetrace::read_image_shape(config.tiff_path, tiff_frames, tiff_h, tiff_w)) {
+                std::cerr << "ERROR: Failed to read the size of the video: " << config.tiff_path << std::endl;
+                return 1;
+            }
             config.img_rows = tiff_h;
             config.img_cols = tiff_w;
             nb_frames = tiff_frames;
+            // an interferometric video (one that holds negative values) gets the intensity column in its traces
+            // file; when this cannot be found out from the video (-1), the localization file decides
+            config.interferometric = freetrace::video_negative_values(config.tiff_path);
         }
 
         print_tracking_banner(loc_csv, output, nb_frames, config); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
@@ -176,8 +242,12 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
         std::string output = argv[3];
 
         // Parse options
-        int window = 7; float threshold = 1.0f; int shift = 1; int batch_sz = 100; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
-        parse_loc_opts(argc, argv, 4, window, threshold, shift, batch_sz);
+        const int batch_not_given = std::numeric_limits<int>::min();
+        int window = 0; float threshold = 1.0f; int shift = 1; int batch_sz = batch_not_given; double psf_sigma = 0.0;
+        parse_loc_opts(argc, argv, 4, window, threshold, shift, batch_sz, psf_sigma);
+        // Frames per step when --batch-size is not given: chosen from the available memory, as for a
+        // single file (0), when the window is derived from the PSF width; 100 with --window, as before.
+        if (batch_sz == batch_not_given) batch_sz = (psf_sigma > 0.0) ? 0 : 100;
         auto opts = parse_tracking_opts(argc, argv, 4);
         auto& config = opts.config;
         bool verbose = config.verbose;
@@ -216,8 +286,7 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
         std::cout << "  Input folder: " << input_folder << std::endl;
         std::cout << "  Output:       " << output << std::endl;
         std::cout << "  Files found:  " << files.size() << std::endl;
-        std::cout << "  Window: " << window << ", Threshold: " << threshold
-                  << ", Shift: " << shift << std::endl;
+        print_loc_settings(window, threshold, shift, psf_sigma);
         std::cout << std::endl;
 
         // Error log for batch mode  // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
@@ -239,6 +308,18 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
             error_log.flush();
         };  // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
 
+        // Two videos whose names differ only in their ending (cell.tif and cell.nd2, or .tif and .tiff) write the
+        // same output files: the later one overwrites the earlier one. Say so before starting.
+        for (size_t a = 0; a < files.size(); ++a) {
+            for (size_t b = a + 1; b < files.size(); ++b) {
+                if (build_loc_csv_path(files[a], output) == build_loc_csv_path(files[b], output))
+                    std::cerr << "WARNING: " << std::filesystem::path(files[a]).filename().string() << " and "
+                              << std::filesystem::path(files[b]).filename().string()
+                              << " write the same output files: the results of the second replace those of the first."
+                              << std::endl;
+            }
+        }
+
         int success_count = 0;
         for (size_t idx = 0; idx < files.size(); ++idx) {
             const auto& input = files[idx];
@@ -248,7 +329,8 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
 
             try {  // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
                 // Step 1: Localization
-                bool lok = freetrace::run(input, output, window, threshold, shift, verbose, "", batch_sz);
+                bool interferometric = false;
+                bool lok = freetrace::run(input, output, window, threshold, shift, verbose, batch_sz, 1, 0, psf_sigma, &interferometric);
                 if (!lok) {
                     std::cerr << "  Localization FAILED for " << fname << ", skipping." << std::endl;
                     log_error(fname, "Localization", "returned false");
@@ -257,10 +339,17 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
                 }
 
                 // Step 2: Tracking
+                // only the number of frames and the frame size are needed: the header is read, not the pixels
                 int nb_frames, img_h, img_w;
-                freetrace::read_image(input, nb_frames, img_h, img_w);
+                if (!freetrace::read_image_shape(input, nb_frames, img_h, img_w)) {
+                    std::cerr << "  Tracking FAILED for " << fname << ": failed to read the size of the video." << std::endl;
+                    log_error(fname, "Tracking", "failed to read the size of the video");
+                    std::cout << std::endl;
+                    continue;
+                }
                 auto track_config = config;
                 track_config.tiff_path = input;
+                track_config.interferometric = interferometric ? 1 : 0;
                 track_config.img_rows = img_h;
                 track_config.img_cols = img_w;
 
@@ -272,6 +361,10 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
                 } else {
                     success_count++;
                 }
+            } catch (const std::bad_alloc&) {
+                std::cerr << "  ERROR for " << fname << ": not enough memory (RAM). Use a smaller PSF width, "
+                             "a shorter or cropped video, or close other programs." << std::endl;
+                log_error(fname, "Memory", "not enough memory (RAM)");
             } catch (const std::exception& e) {
                 std::cerr << "  ERROR for " << fname << ": " << e.what() << std::endl;
                 log_error(fname, "Exception", e.what());
@@ -295,8 +388,8 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
     if (argc >= 4 && std::string(argv[1]) == "localize") {
         std::string input = argv[2];
         std::string output = argv[3];
-        int window = 7; float threshold = 1.0f; int shift = 1; int batch_sz = 0; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
-        parse_loc_opts(argc, argv, 4, window, threshold, shift, batch_sz);
+        int window = 0; float threshold = 1.0f; int shift = 1; int batch_sz = 0; double psf_sigma = 0.0;
+        parse_loc_opts(argc, argv, 4, window, threshold, shift, batch_sz, psf_sigma);
         // Optional frame range, used by the GUI preview: the whole video is read and normalised,
         // only these frames are localized (see freetrace::run).
         int first_frame = 1, num_frames = 0;
@@ -308,10 +401,9 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
         std::cout << "FreeTrace - Localization" << std::endl;
         std::cout << "  Input:  " << input << std::endl;
         std::cout << "  Output: " << output << std::endl;
-        std::cout << "  Window: " << window << ", Threshold: " << threshold
-                  << ", Shift: " << shift << std::endl;
+        print_loc_settings(window, threshold, shift, psf_sigma);
 
-        return freetrace::run(input, output, window, threshold, shift, /*verbose=*/true, "", batch_sz, first_frame, num_frames) ? 0 : 1;
+        return freetrace::run(input, output, window, threshold, shift, /*verbose=*/true, batch_sz, first_frame, num_frames, psf_sigma) ? 0 : 1;
     } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
 
     // ---- Mode 3: Full pipeline (localization + tracking) ---- // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
@@ -321,8 +413,8 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
         std::string output = argv[2];
 
         // Parse localization options
-        int window = 7; float threshold = 1.0f; int shift = 1; int batch_sz = 0; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
-        parse_loc_opts(argc, argv, 3, window, threshold, shift, batch_sz);
+        int window = 0; float threshold = 1.0f; int shift = 1; int batch_sz = 0; double psf_sigma = 0.0;
+        parse_loc_opts(argc, argv, 3, window, threshold, shift, batch_sz, psf_sigma);
 
         // Parse tracking options
         auto opts = parse_tracking_opts(argc, argv, 3);
@@ -334,19 +426,23 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
         std::cout << "  Input:  " << input << std::endl;
         std::cout << "  Output: " << output << std::endl;
         std::cout << "\n=== Step 1: Localization ===" << std::endl;
-        std::cout << "  Window: " << window << ", Threshold: " << threshold
-                  << ", Shift: " << shift << std::endl;
+        print_loc_settings(window, threshold, shift, psf_sigma);
 
-        bool lok = freetrace::run(input, output, window, threshold, shift, verbose, "", batch_sz); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
+        bool interferometric = false;
+        bool lok = freetrace::run(input, output, window, threshold, shift, verbose, batch_sz, 1, 0, psf_sigma, &interferometric);
         if (!lok) {
             std::cerr << "Localization failed." << std::endl;
             return 1;
         }
+        config.interferometric = interferometric ? 1 : 0;
 
         // --- Step 2: Tracking ---
-        // Get nb_frames and image dimensions from the TIFF
+        // Get nb_frames and image dimensions from the header of the video (the pixels are not read again)
         int nb_frames, tiff_h, tiff_w;
-        freetrace::read_image(input, nb_frames, tiff_h, tiff_w);
+        if (!freetrace::read_image_shape(input, nb_frames, tiff_h, tiff_w)) {
+            std::cerr << "ERROR: Failed to read the size of the video: " << input << std::endl;
+            return 1;
+        }
         config.tiff_path = input;
         config.img_rows = tiff_h;
         config.img_cols = tiff_w;
@@ -362,5 +458,20 @@ int main(int argc, char* argv[]) { // Modified by Claude (claude-opus-4-6, Anthr
 
     // No valid arguments
     print_usage();
-    return 0; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
+    return 0;
+}
+
+// Whatever goes wrong ends with a message and exit code 1, not with an abort.
+int main(int argc, char* argv[]) {
+    try {
+        return freetrace_main(argc, argv);
+    } catch (const std::bad_alloc&) {
+        std::cerr << "ERROR: Not enough memory (RAM): FreeTrace could not get the memory it needs. "
+                     "Use a smaller PSF width, a shorter or cropped video, or close other programs." << std::endl;
+    } catch (const std::exception& e) {
+        std::cerr << "ERROR: " << e.what() << std::endl;
+    } catch (...) {
+        std::cerr << "ERROR: unknown error." << std::endl;
+    }
+    return 1;
 }

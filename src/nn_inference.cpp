@@ -15,8 +15,23 @@
 #include <iostream>
 #include <fstream>
 #include <thread> // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16
+#include <functional>
+#include <string>
 
 namespace freetrace {
+
+// Failed predictions (see nn_inference.h).
+static int g_failed_predictions = 0;
+static std::string g_first_failure;
+
+static void note_failed_prediction(const std::string& what) {
+    if (g_failed_predictions == 0) g_first_failure = what;
+    ++g_failed_predictions;
+}
+
+int nn_failed_predictions() { return g_failed_predictions; }
+const std::string& nn_first_failure() { return g_first_failure; }
+void nn_reset_failures() { g_failed_predictions = 0; g_first_failure.clear(); }
 
 // ============================================================ // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
 // Direct k model: load weights and compute without ONNX Runtime
@@ -481,6 +496,7 @@ float predict_alpha_nn(const NNModels& models,
             return (float)iqr_mean_d(preds);
         } catch (const Ort::Exception& e) {
             std::cerr << "Alpha predict error: " << e.what() << std::endl;
+            note_failed_prediction(e.what());
         }
     }
     return 1.0f;
@@ -553,23 +569,42 @@ std::vector<float> predict_alpha_nn_batch(const NNModels& models, // Modified by
 #endif
         if (!predicted) {
             auto* session = static_cast<Ort::Session*>(it->second);
-            try {
-                auto& mem_info = *static_cast<Ort::MemoryInfo*>(models.mem_info);
-                std::vector<int64_t> shape = {total_batch, model_num, 1, 3};
-                Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
-                    mem_info, data.data(), data.size(), shape.data(), shape.size());
-                const char* input_names[] = {models.alpha_input_names.at(model_num).c_str()};
-                const char* output_names[] = {models.alpha_output_names.at(model_num).c_str()};
+            const size_t per_window = static_cast<size_t>(model_num) * 3;
+            // The windows [first, last) of this group through the model: all of them in one call. When the runtime
+            // refuses them (mostly because the memory ran out), half as many are tried at once, down to 1/16 of the
+            // group; a failure after that is noted (see nn_failed_predictions) and the defaults stay.
+            bool said = false;                       // the message about smaller steps is given once per call
+            std::function<bool(int, int, int)> run_windows = [&](int first, int last, int depth) -> bool {
+                try {
+                    auto& mem_info = *static_cast<Ort::MemoryInfo*>(models.mem_info);
+                    std::vector<int64_t> shape = {last - first, model_num, 1, 3};
+                    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
+                        mem_info, data.data() + static_cast<size_t>(first) * per_window,
+                        static_cast<size_t>(last - first) * per_window, shape.data(), shape.size());
+                    const char* input_names[] = {models.alpha_input_names.at(model_num).c_str()};
+                    const char* output_names[] = {models.alpha_output_names.at(model_num).c_str()};
 
-                auto outputs = session->Run(*static_cast<Ort::RunOptions*>(models.run_options),
-                                            input_names, &input_tensor, 1, output_names, 1);
+                    auto outputs = session->Run(*static_cast<Ort::RunOptions*>(models.run_options),
+                                                input_names, &input_tensor, 1, output_names, 1);
 
-                float* p = outputs[0].GetTensorMutableData<float>();
-                for (int i = 0; i < total_batch; i++) pred_buf[i] = p[i];
-                predicted = true;
-            } catch (const Ort::Exception& e) {
-                std::cerr << "Alpha batch predict error: " << e.what() << std::endl;
-            }
+                    float* p = outputs[0].GetTensorMutableData<float>();
+                    for (int i = 0; i < last - first; i++) pred_buf[first + i] = p[i];
+                    return true;
+                } catch (const Ort::Exception& e) {
+                    if (last - first > 1 && depth < 4) {
+                        if (!said)
+                            std::cerr << "The neural network could not take " << (last - first) << " windows at once ("
+                                      << e.what() << "): going on with fewer at once." << std::endl;
+                        said = true;
+                        const int middle = first + (last - first) / 2;
+                        return run_windows(first, middle, depth + 1) && run_windows(middle, last, depth + 1);
+                    }
+                    std::cerr << "Alpha batch predict error: " << e.what() << std::endl;
+                    note_failed_prediction(e.what());
+                    return false;
+                }
+            };
+            predicted = run_windows(0, total_batch, 0);
         }
 
         if (predicted) {
@@ -631,6 +666,7 @@ float predict_k_nn(const NNModels& models, // Modified by Claude (claude-opus-4-
         return std::isnan(k) ? 1.0f : k;
     } catch (const Ort::Exception& e) {
         std::cerr << "K predict error: " << e.what() << std::endl;
+        note_failed_prediction(e.what());
         return 0.5f;
     }
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
@@ -701,6 +737,7 @@ std::vector<float> predict_k_nn_batch(const NNModels& models, // Modified by Cla
         }
     } catch (const Ort::Exception& e) {
         std::cerr << "K batch predict error: " << e.what() << std::endl;
+        note_failed_prediction(e.what());
     }
     return results; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
@@ -771,6 +808,7 @@ float predict_alpha_nn(const NNModels& models,
         if (preds.size() <= 4) return (float)vec_mean_d(preds);
         return (float)iqr_mean_d(preds);
     }
+    note_failed_prediction("the CoreML model gave no prediction");
 #else
     (void)models; (void)xs; (void)ys;
 #endif
@@ -842,6 +880,8 @@ std::vector<float> predict_alpha_nn_batch(const NNModels& models,
                 if (preds.size() <= 4) results[orig_idx] = (float)vec_mean_d(preds);
                 else results[orig_idx] = (float)iqr_mean_d(preds);
             }
+        } else {
+            note_failed_prediction("the CoreML model gave no prediction");
         }
     }
 #else

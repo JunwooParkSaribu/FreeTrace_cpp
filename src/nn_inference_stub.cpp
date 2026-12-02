@@ -30,4 +30,9 @@ std::vector<float> predict_k_nn_batch(const NNModels&,
     return std::vector<float>(ys.size(), 0.5f);
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
 
+// no neural network in this build: nothing can fail
+int nn_failed_predictions() { return 0; }
+const std::string& nn_first_failure() { static const std::string none; return none; }
+void nn_reset_failures() {}
+
 } // namespace freetrace

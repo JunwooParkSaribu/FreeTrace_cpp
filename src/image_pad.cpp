@@ -254,6 +254,64 @@ std::vector<float> likelihood( // Modified by Claude (claude-opus-4-6, Anthropic
     return L;
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
 
+void window_values(
+    const std::vector<float>& crop_imgs,
+    const Image2D& gauss_grid,
+    int nb_imgs, int nb_crops,
+    int window_size1, int window_size2,
+    std::vector<float>& i_raw,
+    std::vector<float>& centre,
+    std::vector<float>& g_bar
+) {
+    int surface_window = window_size1 * window_size2;
+    int middle = surface_window / 2;
+
+    // g_bar = gauss_grid - mean(gauss_grid)
+    float g_mean = image_mean(gauss_grid);
+    g_bar.resize(surface_window);
+    for (int i = 0; i < window_size1; ++i)
+        for (int j = 0; j < window_size2; ++j)
+            g_bar[i * window_size2 + j] = gauss_grid.data[i * gauss_grid.cols + j] - g_mean;
+
+    double g_squared_sum = 0.0;
+    for (int i = 0; i < surface_window; ++i)
+        g_squared_sum += (double)g_bar[i] * (double)g_bar[i];
+
+    i_raw.assign((size_t)nb_imgs * nb_crops, 0.0f);
+    centre.assign((size_t)nb_imgs * nb_crops, 0.0f);
+
+    #pragma omp parallel for schedule(static)
+    for (int n = 0; n < nb_imgs; ++n) {
+#ifdef USE_ACCELERATE
+        std::vector<float> centred(surface_window);
+#endif
+        for (int c = 0; c < nb_crops; ++c) {
+            size_t base = ((size_t)n * nb_crops + c) * surface_window;
+#ifdef USE_ACCELERATE
+            // the window minus its mean, then its dot product with g_bar
+            float mean_f;
+            vDSP_meanv(crop_imgs.data() + base, 1, &mean_f, surface_window);
+            float neg_mean = -mean_f;
+            vDSP_vsadd(crop_imgs.data() + base, 1, &neg_mean, centred.data(), 1, surface_window);
+            float dot_f;
+            vDSP_dotpr(centred.data(), 1, g_bar.data(), 1, &dot_f, surface_window);
+            i_raw[(size_t)n * nb_crops + c] = (float)((double)dot_f / g_squared_sum);
+            centre[(size_t)n * nb_crops + c] = centred[middle];
+#else
+            double mean = 0.0;
+            for (int p = 0; p < surface_window; ++p)
+                mean += (double)crop_imgs[base + p];
+            mean /= surface_window;
+            double dot_val = 0.0;
+            for (int p = 0; p < surface_window; ++p)
+                dot_val += ((double)crop_imgs[base + p] - mean) * (double)g_bar[p];
+            i_raw[(size_t)n * nb_crops + c] = (float)(dot_val / g_squared_sum);
+            centre[(size_t)n * nb_crops + c] = (float)((double)crop_imgs[base + middle] - mean);
+#endif
+        }
+    }
+}
+
 std::vector<float> mapping(
     const std::vector<float>& c_likelihood,
     int nb_img, int row_shape, int col_shape, int shift

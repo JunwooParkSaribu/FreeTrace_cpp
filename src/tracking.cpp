@@ -2,8 +2,11 @@
 #include "tracking.h"
 #include "nn_inference.h" // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
 #include <algorithm>
+#include <cstdio>   // std::remove
+#include <new>
 #include <numeric>
 #include <queue>
+#include <sys/stat.h>
 #include <cmath>
 #include <fstream>
 #include <sstream>
@@ -509,22 +512,130 @@ static std::string fmt_double(double v) {
     return s;
 }
 
-void write_trajectory_csv(const std::string& path,
+// A CSV file of the tracking that cannot be written in full (the drive is full, the memory runs out) is taken away
+// again when this object goes: a cut-short file must not stay.
+namespace {
+struct UnfinishedFile {
+    std::ofstream& stream;
+    const std::string& path;
+    bool done;
+    ~UnfinishedFile() {
+        if (!done) {
+            stream.close();
+            std::remove(path.c_str());
+        }
+    }
+};
+} // namespace
+
+// Opens a result file for writing. When the memory runs out inside the opening itself, the file may already have been
+// created (or emptied): an empty file is then taken away again before the error goes on, so that no empty result
+// file is left. (A file of an earlier run that the opening has not touched yet is not empty, and stays.)
+static void open_result_file(std::ofstream& stream, const std::string& path) {
+    try {
+        stream.open(path);
+    } catch (const std::bad_alloc&) {
+        // (the size is read with stat(): it asks for no memory, which is what has just run out)
+        try { stream.close(); } catch (...) {}
+#ifdef _WIN32
+        struct _stat file_info;
+        if (_stat(path.c_str(), &file_info) == 0 && file_info.st_size == 0) std::remove(path.c_str());
+#else
+        struct stat file_info;
+        if (stat(path.c_str(), &file_info) == 0 && file_info.st_size == 0) std::remove(path.c_str());
+#endif
+        throw;
+    }
+}
+
+// Interferometric videos: the 'intensity' column of the localization file, kept as text so that the traces file
+// carries exactly the value that the localization file holds.
+LocIntensities read_localization_intensity(const std::string& path, bool* holds_dark_spot) {
+    LocIntensities intensities;
+    if (holds_dark_spot) *holds_dark_spot = false;
+    std::ifstream file(path);
+    if (!file.is_open()) return intensities;
+    auto trimmed = [](std::string text) {
+        while (!text.empty() && (text.front() == ' ' || text.front() == '\r')) text.erase(text.begin());
+        while (!text.empty() && (text.back() == ' ' || text.back() == '\r')) text.pop_back();
+        return text;
+    };
+    std::string line;
+    std::getline(file, line);
+    std::istringstream hss(line);
+    std::string col;
+    int frame_col = -1, intensity_col = -1, amp_col = -1, n_cols = 0;
+    while (std::getline(hss, col, ',')) {
+        for (auto& c : col) c = std::tolower(c);
+        col = trimmed(col);
+        if (col == "frame") frame_col = n_cols;
+        else if (col == "intensity") intensity_col = n_cols;
+        else if (col == "amp") amp_col = n_cols;
+        ++n_cols;
+    }
+    // Only a localization file of version 1.6.4 or later is used: it has the column 'amp', and its 'intensity' is
+    // the fitted peak in the units of the video. The 'intensity' of earlier versions is another quantity.
+    if (frame_col < 0 || intensity_col < 0 || amp_col < 0) return intensities;
+    while (std::getline(file, line)) {
+        if (line.empty()) continue;
+        std::istringstream ss(line);
+        std::vector<std::string> vals;
+        std::string val;
+        while (std::getline(ss, val, ',')) vals.push_back(val);
+        if (frame_col >= (int)vals.size()) continue;
+        int frame = 0;
+        try {
+            frame = std::stoi(vals[frame_col]);
+        } catch (const std::exception&) {
+            continue;
+        }
+        std::string text = intensity_col < (int)vals.size() ? trimmed(vals[intensity_col]) : std::string();
+        if (text.empty()) text = "nan";              // a row cut short, or an empty field
+        intensities[frame].push_back(text);
+        if (holds_dark_spot && amp_col >= 0 && amp_col < (int)vals.size()) {
+            try {
+                if (std::stod(vals[amp_col]) < 0.0) *holds_dark_spot = true;
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    return intensities;
+}
+
+bool write_trajectory_csv(const std::string& path,
                           const std::vector<TrajectoryObj>& trajectories,
-                          const Localizations& locs) {
-    std::ofstream f(path);
+                          const Localizations& locs,
+                          const LocIntensities* intensity) {
+    std::ofstream f;
+    open_result_file(f, path);
     if (!f.is_open()) {
         std::cerr << "Error: cannot write to " << path << std::endl;
-        return;
+        return false;
     }
-    f << "traj_idx,frame,x,y,z\n";
+    UnfinishedFile unfinished{f, path, false};
+    f << (intensity ? "traj_idx,frame,x,y,z,intensity\n" : "traj_idx,frame,x,y,z\n");
     for (const auto& traj : trajectories) {
         for (const auto& [frame, idx] : traj.tuples) {
             const auto& pos = locs.at(frame)[idx];
-            f << traj.index << "," << frame << "," << fmt_double(pos[0]) << "," << fmt_double(pos[1]) << "," << fmt_double(pos[2]) << "\n";
+            f << traj.index << "," << frame << "," << fmt_double(pos[0]) << "," << fmt_double(pos[1]) << "," << fmt_double(pos[2]);
+            if (intensity) {
+                // the intensity of the localization of this point, as the localization file holds it
+                const auto found = intensity->find(frame);
+                if (found != intensity->end() && idx >= 0 && idx < (int)found->second.size()) f << "," << found->second[idx];
+                else f << ",nan";
+            }
+            f << "\n";
         }
     }
-} // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
+    f.flush();
+    if (!f.good()) {
+        std::cerr << "Error: the write failed for " << path
+                  << ". The output drive may have run out of space or become inaccessible." << std::endl;
+        return false;
+    }
+    unfinished.done = true;
+    return true;
+}
 
 // ============================================================
 // Greedy shortest matching (segmentation helper)
@@ -2464,6 +2575,40 @@ std::vector<TrajectoryObj> forecast(const Localizations& locs, // Modified by Cl
 
 #ifdef USE_LIBPNG
 #include <png.h>
+#include <cstdio>   // std::remove
+
+// Writes an 8-bit RGB picture (width x height x 3 bytes, row by row). False, with nothing left on the drive, when
+// the file cannot be written in full. Every failure of the PNG library comes back here: without the return point
+// set below, the library ends the whole program on its first error (full drive, no memory).
+static bool write_rgb_png(const std::string& path, const uint8_t* rgb, int width, int height) {
+    FILE* fp = fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_infop info = png ? png_create_info_struct(png) : nullptr;
+    if (!png || !info) {
+        if (png) png_destroy_write_struct(&png, nullptr);
+        fclose(fp);
+        std::remove(path.c_str());
+        return false;
+    }
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_write_struct(&png, &info);
+        fclose(fp);
+        std::remove(path.c_str());
+        return false;
+    }
+    png_init_io(png, fp);
+    png_set_IHDR(png, info, width, height, 8, PNG_COLOR_TYPE_RGB,
+                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(png, info);
+    for (int r = 0; r < height; r++)
+        png_write_row(png, rgb + static_cast<size_t>(r) * static_cast<size_t>(width) * 3);
+    png_write_end(png, nullptr);
+    png_destroy_write_struct(&png, &info);
+    const bool closed = (fclose(fp) == 0);      // the last bytes go to the drive here
+    if (!closed) std::remove(path.c_str());
+    return closed;
+}
 #endif
 
 // Bresenham line drawing on RGB buffer // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
@@ -2840,7 +2985,7 @@ std::vector<TrajectoryObj> post_processing(const std::vector<TrajectoryObj>& tra
     return filtered; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
 }
 
-void make_trajectory_image(const std::string& output_path, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
+bool make_trajectory_image(const std::string& output_path,
                            const std::vector<TrajectoryObj>& trajectories,
                            const Localizations& locs,
                            int img_rows, int img_cols) {
@@ -2854,8 +2999,15 @@ void make_trajectory_image(const std::string& output_path, // Modified by Claude
     int out_rows = img_rows * upscale; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
     int out_cols = img_cols * upscale;
 
-    // Create black RGB image // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    std::vector<uint8_t> img(out_rows * out_cols * 3, 0);
+    // Create black RGB image. Its size is computed without overflow; a picture of more than 2 GB (a coordinate far
+    // outside any frame, in a hand-made localization file) is not drawn.
+    if (out_rows <= 0 || out_cols <= 0
+        || static_cast<size_t>(out_rows) * static_cast<size_t>(out_cols) * 3 > (static_cast<size_t>(1) << 31)) {
+        std::cerr << "The picture of the trajectories (" << output_path << ") was not drawn: " << out_cols << " x " << out_rows
+                  << " pixels is not a size that can be drawn." << std::endl;
+        return false;
+    }
+    std::vector<uint8_t> img(static_cast<size_t>(out_rows) * static_cast<size_t>(out_cols) * 3, 0);
 
     // Draw trajectories // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
     for (const auto& traj : trajectories) {
@@ -2876,23 +3028,16 @@ void make_trajectory_image(const std::string& output_path, // Modified by Claude
         }
     }
 
-    // Write PNG // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    FILE* fp = fopen(output_path.c_str(), "wb");
-    if (!fp) { std::cerr << "Error: cannot write " << output_path << std::endl; return; }
-    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    png_infop info = png_create_info_struct(png);
-    png_init_io(png, fp);
-    png_set_IHDR(png, info, out_cols, out_rows, 8, PNG_COLOR_TYPE_RGB, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-    png_write_info(png, info);
-    for (int r = 0; r < out_rows; r++) { // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-        png_write_row(png, &img[r * out_cols * 3]);
+    // Write PNG
+    if (!write_rgb_png(output_path, img.data(), out_cols, out_rows)) {
+        std::cerr << "Error: cannot write " << output_path << std::endl;
+        return false;
     }
-    png_write_end(png, nullptr); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
-    png_destroy_write_struct(&png, &info);
-    fclose(fp);
+    return true;
 #else
-    std::cerr << "Warning: libpng not available, skipping trajectory image" << std::endl; // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-11
+    (void)output_path; (void)trajectories; (void)locs; (void)img_rows; (void)img_cols;
+    std::cerr << "Warning: libpng not available, skipping trajectory image" << std::endl;
+    return false;
 #endif
 }
 
@@ -2911,18 +3056,20 @@ static std::vector<int> get_sorted_time_steps(const Localizations& loc) { // Mod
 // H-K (diffusion) output: compute and write H, K per trajectory
 // ============================================================
 
-void write_hk_csv(const std::string& path, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
+bool write_hk_csv(const std::string& path,
                   const std::vector<TrajectoryObj>& trajectories,
                   const Localizations& locs,
                   bool use_nn,
                   std::vector<double>& out_H,
                   std::vector<double>& out_K) {
     out_H.clear(); out_K.clear();
-    std::ofstream f(path);
+    std::ofstream f;
+    open_result_file(f, path);
     if (!f.is_open()) {
         std::cerr << "Error: cannot write to " << path << std::endl;
-        return;
+        return false;
     }
+    UnfinishedFile unfinished{f, path, false};
     f << std::setprecision(17); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
     f << "traj_idx,H,K\n";
 
@@ -2958,7 +3105,14 @@ void write_hk_csv(const std::string& path, // Modified by Claude (claude-opus-4-
     // K estimation (fast — direct computation, no sub-batching needed)
     std::cerr << "PROGRESS:100:Estimating K..." << std::endl;
     auto k_batch = predict_k_nn_batch(g_nn_models, all_xs, all_ys);
-    // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
+    if (nn_failed_predictions() > 0) {
+        // A failed prediction left the default value in its place (H = 0.5): the file would hold values that the
+        // neural network did not give. It is not written (UnfinishedFile takes it away).
+        std::cerr << "ERROR: The neural network failed while H and K were estimated (" << nn_first_failure() << "; "
+                  << nn_failed_predictions() << " failed prediction(s)). The memory may have run out: close other "
+                  << "programs and run the tracking again. The diffusion file " << path << " is not written." << std::endl;
+        return false;
+    }
 
     for (int i = 0; i < (int)trajectories.size(); i++) {
         float alpha = alpha_batch[i];
@@ -2969,7 +3123,15 @@ void write_hk_csv(const std::string& path, // Modified by Claude (claude-opus-4-
         out_H.push_back(H);
         out_K.push_back(K);
     }
-} // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
+    f.flush();
+    if (!f.good()) {
+        std::cerr << "Error: the write failed for " << path
+                  << ". The output drive may have run out of space or become inaccessible." << std::endl;
+        return false;
+    }
+    unfinished.done = true;
+    return true;
+}
 
 // Seaborn "mako" colormap (256 entries, sampled from seaborn) // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
 static void mako_colormap(double t, uint8_t& r, uint8_t& g, uint8_t& b) {
@@ -3199,13 +3361,13 @@ static std::string fmt_sci(double val) {
     return buf;
 } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
 
-void make_hk_distribution_image(const std::string& path, // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
+bool make_hk_distribution_image(const std::string& path,
                                 const std::vector<double>& H_vals,
                                 const std::vector<double>& K_vals) {
 #ifdef USE_LIBPNG
-    if (H_vals.empty() || H_vals.size() != K_vals.size()) return;
+    if (H_vals.empty() || H_vals.size() != K_vals.size()) return false;
     int n = (int)H_vals.size();
-    if (n < 2) return;
+    if (n < 2) return false;
 
     // Image dimensions
     const int IMG_W = 900, IMG_H = 900;
@@ -3418,25 +3580,17 @@ void make_hk_distribution_image(const std::string& path, // Modified by Claude (
     } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-15
 
     // Write PNG
-    FILE* fp = fopen(path.c_str(), "wb");
-    if (!fp) { std::cerr << "Error: cannot write " << path << std::endl; return; }
-    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    png_infop info = png_create_info_struct(png);
-    png_init_io(png, fp);
-    png_set_IHDR(png, info, IMG_W, IMG_H, 8, PNG_COLOR_TYPE_RGB,
-                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-    png_write_info(png, info);
-    for (int r = 0; r < IMG_H; r++) {
-        png_write_row(png, &img[r * IMG_W * 3]);
+    if (!write_rgb_png(path, img.data(), IMG_W, IMG_H)) {
+        std::cerr << "Error: cannot write " << path << std::endl;
+        return false;
     }
-    png_write_end(png, nullptr);
-    png_destroy_write_struct(&png, &info);
-    fclose(fp);
+    return true;
 #else
     (void)path; (void)H_vals; (void)K_vals;
     std::cerr << "Warning: libpng not available, skipping H-K distribution image" << std::endl;
+    return false;
 #endif
-} // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
+}
 
 // ============================================================
 // run_tracking: top-level entry point
@@ -3514,9 +3668,15 @@ static std::string derive_output_base(const TrackingConfig& config, const std::s
     std::string src = config.tiff_path.empty() ? loc_csv_path : config.tiff_path;
     auto slash = rfind_path_sep(src);
     std::string fname = (slash != std::string::npos) ? src.substr(slash + 1) : src;
-    // Strip .tif/.tiff extension
+    // Strip .tif/.tiff/.nd2: the name is cut as for the localization file (build_loc_csv_path() in main.cpp), so
+    // that the outputs of the tracking carry the same base name as <name>_loc.csv. (An ND2 video used to keep its
+    // ending here: <name>.nd2_traces.csv beside <name>_loc.csv.)
+    bool video_name = false;
     auto tif_pos = fname.find(".tif");
-    if (tif_pos != std::string::npos) return fname.substr(0, tif_pos);
+    if (tif_pos != std::string::npos) { fname = fname.substr(0, tif_pos); video_name = true; }
+    auto nd2_pos = fname.find(".nd2");
+    if (nd2_pos != std::string::npos) { fname = fname.substr(0, nd2_pos); video_name = true; }
+    if (video_name) return fname;
     // Strip _loc.csv for loc-based naming
     auto loc_pos = fname.find("_loc.csv");
     if (loc_pos != std::string::npos) return fname.substr(0, loc_pos);
@@ -3530,6 +3690,11 @@ bool run_tracking(const std::string& loc_csv_path, // Modified by Claude (claude
                   const std::string& output_path,
                   int nb_frames,
                   TrackingConfig config) {
+    // The models of the neural network are released on every way out of this function, an error included (in batch
+    // mode the next video would otherwise load them a second time).
+    struct ModelRelease {
+        ~ModelRelease() { if (g_nn_models.loaded) free_nn_models(g_nn_models); }
+    } model_release;
     if (config.verbose) std::cerr << "Reading localization CSV: " << loc_csv_path << std::endl;
     auto loc = read_localization_csv(loc_csv_path, nb_frames);
     if (loc.empty()) {
@@ -3629,7 +3794,18 @@ bool run_tracking(const std::string& loc_csv_path, // Modified by Claude (claude
 
     // Run forecast
     if (config.verbose) std::cerr << "Starting trajectory inference..." << std::endl;
+    nn_reset_failures();
     auto trajectories = forecast(loc, t_avail_steps, max_jumps, nb_frames, config);
+    if (nn_failed_predictions() > 0) {
+        // A failed prediction left the default exponent in its place: trajectories built with it are not the result
+        // of the fBm mode. Nothing is written.
+        std::cerr << "ERROR: The neural network that estimates the diffusion of the trajectories failed during the tracking ("
+                  << nn_first_failure() << "; " << nn_failed_predictions() << " failed prediction(s)). The memory may have "
+                  << "run out: close other programs, or run the tracking without the fBm mode. No result is written."
+                  << std::endl;
+        if (g_nn_models.loaded) free_nn_models(g_nn_models);
+        return false;
+    }
 
     if (config.verbose) {
         std::cerr << "Found " << trajectories.size() << " trajectories" << std::endl;
@@ -3646,9 +3822,32 @@ bool run_tracking(const std::string& loc_csv_path, // Modified by Claude (claude
     std::string base = derive_output_base(config, loc_csv_path); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
     std::string sep(1, PATH_SEP); // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
 
+    // The names of the outputs, all built before anything is written.
+    const std::string out_img = output_path + sep + base + "_traces.png";
+    const std::string out_hk_img = output_path + sep + base + "_diffusion_distribution.png";
+    // Pictures of an earlier run in the same folder must not stay beside the new files when no new picture is
+    // drawn: they are taken away first.
+    std::remove(out_img.c_str());
+    if (config.hk_output) std::remove(out_hk_img.c_str());
+
     // Write trajectory CSV
     std::string out_csv = output_path + sep + base + "_traces.csv";
-    write_trajectory_csv(out_csv, trajectories, loc);
+    // Interferometric video: the traces file gets the intensity of every point as its last column.
+    LocIntensities intensities;
+    bool interferometric = (config.interferometric == 1);
+    if (config.interferometric != 0) {
+        bool holds_dark_spot = false;
+        intensities = read_localization_intensity(loc_csv_path, &holds_dark_spot);
+        if (config.interferometric < 0) interferometric = holds_dark_spot;
+        if (interferometric && intensities.empty())
+            std::cerr << "The localization file has no columns 'intensity' and 'amp' as written since version 1.6.4: "
+                         "the column 'intensity' of the traces file is filled with nan." << std::endl;
+    }
+    if (!write_trajectory_csv(out_csv, trajectories, loc, interferometric ? &intensities : nullptr)) {
+        // the trajectories are the result of the tracking: without their file the run has failed
+        if (g_nn_models.loaded) free_nn_models(g_nn_models);
+        return false;
+    }
     if (config.verbose) std::cerr << "Written: " << out_csv << std::endl;
 
     // Trajectory visualization image
@@ -3665,20 +3864,36 @@ bool run_tracking(const std::string& loc_csv_path, // Modified by Claude (claude
         img_rows = (int)std::ceil(max_y) + 2;
         img_cols = (int)std::ceil(max_x) + 2;
     }
-    std::string out_img = output_path + sep + base + "_traces.png";
-    make_trajectory_image(out_img, trajectories, loc, img_rows, img_cols);
-    if (config.verbose) std::cerr << "Written: " << out_img << " (" << img_cols << "x" << img_rows << " * upscale)" << std::endl;
+    // The two pictures are extras: the trajectories are already written, and no failure of a picture (no memory, a
+    // full drive) may cost them or end the program.
+    bool img_written = false;
+    try {
+        img_written = make_trajectory_image(out_img, trajectories, loc, img_rows, img_cols);
+    } catch (const std::bad_alloc&) {
+        std::cerr << "The picture of the trajectories (" << out_img << ") was not drawn: not enough memory (RAM). "
+                     "The trajectories themselves are written." << std::endl;
+    }
+    if (img_written && config.verbose)
+        std::cerr << "Written: " << out_img << " (" << img_cols << "x" << img_rows << " * upscale)" << std::endl;
 
     // H-K (diffusion) output when fBm mode is on // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
     if (config.hk_output) {
         std::vector<double> H_vals, K_vals;
         std::string out_hk_csv = output_path + sep + base + "_diffusion.csv";
-        write_hk_csv(out_hk_csv, trajectories, loc, config.use_nn, H_vals, K_vals);
+        if (!write_hk_csv(out_hk_csv, trajectories, loc, config.use_nn, H_vals, K_vals)) {
+            if (g_nn_models.loaded) free_nn_models(g_nn_models);
+            return false;
+        }
         if (config.verbose) std::cerr << "Written: " << out_hk_csv << std::endl;
 
-        std::string out_hk_img = output_path + sep + base + "_diffusion_distribution.png";
-        make_hk_distribution_image(out_hk_img, H_vals, K_vals);
-        if (config.verbose) std::cerr << "Written: " << out_hk_img << std::endl;
+        bool hk_img_written = false;
+        try {
+            hk_img_written = make_hk_distribution_image(out_hk_img, H_vals, K_vals);
+        } catch (const std::bad_alloc&) {
+            std::cerr << "The picture of the H-K distribution (" << out_hk_img << ") was not drawn: not enough memory (RAM). "
+                         "The diffusion file itself is written." << std::endl;
+        }
+        if (hk_img_written && config.verbose) std::cerr << "Written: " << out_hk_img << std::endl;
     } // Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-13
 
     // Cleanup NN models
