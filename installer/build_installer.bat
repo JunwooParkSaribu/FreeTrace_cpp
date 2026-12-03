@@ -299,12 +299,10 @@ REM  Step 2: Build FreeTrace_GUI.exe with PyInstaller
 REM ============================================================
 echo.
 echo === Step 2: Building FreeTrace_GUI.exe ===
-REM Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03
 python -m pip install pyinstaller PyQt6 scipy numpy pandas tifffile nd2 google-genai matplotlib seaborn --quiet
 REM Every package gui.py needs must be importable here, or the GUI quits at start-up
 python -c "import PyInstaller, PyQt6, numpy, pandas, scipy, matplotlib, seaborn, tifffile, nd2"
 if errorlevel 1 (echo ERROR: this Python cannot import every GUI package - the app would not start && exit /b 1)
-REM Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03
 python -m PyInstaller "!ROOT!\gui.spec" --noconfirm --clean --distpath "!ROOT!\dist" --workpath "!ROOT!\build_pyinstaller"
 if errorlevel 1 (echo ERROR: PyInstaller failed && exit /b 1)
 
