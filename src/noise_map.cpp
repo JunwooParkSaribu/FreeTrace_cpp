@@ -347,10 +347,10 @@ void frame_likelihood(const float* i_raw, const float* centre, const std::vector
     // windows cover and their number (c = 1, 0 areas and 0 windows when they are too few). Quiet: inside the frame,
     // with noise, and (near given) not near anything notable.
     std::vector<double> values;
-    auto read_c = [&](const std::vector<unsigned char>* near, double& c, double& areas, double& count) {
+    auto read_c = [&](const std::vector<unsigned char>* excluded, double& c, double& areas, double& count) {
         values.clear();
         for (size_t k = 0; k < windows; ++k)
-            if (interior[k] && !(near && (*near)[k]) && sd[k] > 0.0 && std::isfinite(z[k])) values.push_back(z[k]);
+            if (interior[k] && !(excluded && (*excluded)[k]) && sd[k] > 0.0 && std::isfinite(z[k])) values.push_back(z[k]);
         areas = static_cast<double>(values.size()) * static_cast<double>(shift * shift) / static_cast<double>(window_size * window_size);
         if (areas < QUIET_MIN) { c = 1.0; areas = 0.0; count = 0.0; return; }
         count = static_cast<double>(values.size());
@@ -376,8 +376,8 @@ void frame_likelihood(const float* i_raw, const float* centre, const std::vector
             }
         const std::vector<unsigned char> exclude = box_any(core, rows, cols, half, half);
         if (blocks.sd_map(exclude.data(), sd_map)) z_of(sd_map); else z_of(sd0);
-        const std::vector<unsigned char> near = box_any(notable, nr, nc, grid_radius, grid_radius);
-        read_c(&near, c, areas, count);
+        const std::vector<unsigned char> near_notable = box_any(notable, nr, nc, grid_radius, grid_radius);
+        read_c(&near_notable, c, areas, count);
     }
     // c is used when it stands above 1 by AGREE standard deviations of a reading
     double used = 1.0;

@@ -131,7 +131,7 @@ set "CUDNN_ZIP=!DEPS!\cudnn.zip"
 set "CUDNN_URL=https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-!CUDNN_VERSION!_cuda12-archive.zip"
 echo     URL: !CUDNN_URL!
 echo     This may take several minutes (cuDNN is ~700 MB) ...
-curl.exe -L --progress-bar -o "!CUDNN_ZIP!" "!CUDNN_URL!"
+curl.exe -f -L --progress-bar -o "!CUDNN_ZIP!" "!CUDNN_URL!"
 if errorlevel 1 (
     echo ERROR: Failed to download cuDNN.
     echo        Download manually from https://developer.nvidia.com/cudnn
@@ -173,7 +173,7 @@ echo     Not found -- downloading ONNX Runtime GPU !ORT_VERSION! ...
 set "ORT_ZIP=!DEPS!\onnxruntime.zip"
 set "ORT_URL=https://github.com/microsoft/onnxruntime/releases/download/v!ORT_VERSION!/onnxruntime-win-x64-gpu-!ORT_VERSION!.zip"
 echo     URL: !ORT_URL!
-curl.exe -L --progress-bar -o "!ORT_ZIP!" "!ORT_URL!"
+curl.exe -f -L --progress-bar -o "!ORT_ZIP!" "!ORT_URL!"
 if errorlevel 1 (
     echo ERROR: Failed to download ONNX Runtime.
     echo        Download manually from https://github.com/microsoft/onnxruntime/releases
@@ -249,8 +249,8 @@ if exist "!INNO_DEFAULT!" (
 REM Download Inno Setup
 echo     Not found -- downloading Inno Setup 6 ...
 set "INNO_EXE=!DEPS!\innosetup_setup.exe"
-set "INNO_URL=https://jrsoftware.org/download.php/is.exe"
-curl.exe -L --progress-bar -o "!INNO_EXE!" "!INNO_URL!"
+set "INNO_URL=https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
+curl.exe -f -L --progress-bar -o "!INNO_EXE!" "!INNO_URL!"
 if errorlevel 1 (
     echo WARNING: Failed to download Inno Setup. Installer step will be skipped.
     goto :iscc_done
@@ -359,7 +359,7 @@ copy "!CUDNN_DIR!\bin\zlibwapi.dll" "!STAGING!\" >nul 2>&1
 copy "!CUDA_DIR!\bin\zlibwapi.dll" "!STAGING!\" >nul 2>&1
 if not exist "!STAGING!\zlibwapi.dll" (
     echo     Downloading zlibwapi.dll for cuDNN ...
-    curl.exe -L --progress-bar -o "!DEPS!\zlib123dllx64.zip" "https://www.winimage.com/zLibDll/zlib123dllx64.zip"
+    curl.exe -f -L --progress-bar -o "!DEPS!\zlib123dllx64.zip" "https://www.winimage.com/zLibDll/zlib123dllx64.zip"
     if not errorlevel 1 (
         tar -xf "!DEPS!\zlib123dllx64.zip" -C "!DEPS!" dll_x64/zlibwapi.dll 2>nul
         copy "!DEPS!\dll_x64\zlibwapi.dll" "!STAGING!\" >nul 2>&1

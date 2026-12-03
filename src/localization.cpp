@@ -2213,12 +2213,12 @@ static std::vector<char> shadows_of_frame(const float* frame, int height, int wi
     for (int i : order) {
         double subtracted_height = amp[i];
         if (valid[i] && row_a[i] < row_b[i] && col_a[i] < col_b[i]) {
-            bool near = false;
-            for (int j = 0; j < n && !near; ++j) {
-                near = kept[j] && bright[j] != bright[i]
+            bool close_by = false;
+            for (int j = 0; j < n && !close_by; ++j) {
+                close_by = kept[j] && bright[j] != bright[i]
                        && std::hypot(rows[j] - rows[i], cols[j] - cols[i]) <= reach[j];
             }
-            if (near) {
+            if (close_by) {
                 values.clear();
                 shape.clear();
                 for (int r = row_a[i]; r < row_b[i]; ++r) {

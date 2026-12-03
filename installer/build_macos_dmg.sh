@@ -41,7 +41,7 @@ if [[ -z "$ORT_DIR" ]]; then
     ORT_DIR="$PROJECT_DIR/onnxruntime-osx-arm64-${ORT_VERSION}"
     if [[ ! -d "$ORT_DIR" ]]; then
         echo "Downloading ONNX Runtime ${ORT_VERSION}..."
-        curl -L -o "$PROJECT_DIR/ort.tgz" "$ORT_URL"
+        curl -f -L -o "$PROJECT_DIR/ort.tgz" "$ORT_URL"
         tar xzf "$PROJECT_DIR/ort.tgz" -C "$PROJECT_DIR"
         rm "$PROJECT_DIR/ort.tgz"
     fi
