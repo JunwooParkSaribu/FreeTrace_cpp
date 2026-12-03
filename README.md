@@ -2,12 +2,10 @@
 
 A high-performance C++ port of [FreeTrace](https://github.com/JunwooParkSaribu/FreeTrace), a single-molecule tracking software for fluorescence microscopy.
 
-This C++ implementation is developed by **Claude** (claude-opus-4-6, Anthropic AI), ported from the original Python/Cython project authored by **Junwoo PARK** (junwoo.park@sorbonne-universite.fr, Sorbonne Université).
-
 **Data privacy:** FreeTrace runs entirely on your local machine. No data is transmitted to any external server.
 
-> **Standalone installer (GPU):** Download the self-contained installer — no compilation or dependency installation required: <!-- Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-17 11:00 -->
-> - **Windows (NVIDIA GPU recommended):** **[Download FreeTrace](https://doi.org/10.5281/zenodo.13336251)** (RTX 2000 / 3000 / 4000 / 5000 series, cuDNN 9.20)
+> **Standalone installer (GPU):** Download the self-contained installer — no compilation or dependency installation required:
+> - **Windows (NVIDIA GPU recommended):** **[Download FreeTrace](https://doi.org/10.5281/zenodo.13336251)** (RTX 2000–5000 series, cuDNN 9.20)
 > - **Mac (Apple Silicon — Apple Neural Engine):** **[Download FreeTrace for macOS](https://doi.org/10.5281/zenodo.13336251)**
 
 > **Don't have a GPU? Run it on CPU:** Download a pre-built binary from the [Releases page](https://github.com/JunwooParkSaribu/FreeTrace_cpp/releases) — no compilers needed. Available for Linux, macOS (Apple Silicon), and Windows (the latest pre-built CPU binaries are those of version 1.6.3.0).
@@ -26,8 +24,7 @@ This project started to estimate how GPT-like / Claude-like models can do code s
 - [Build](#build) — build instructions for Linux, macOS, and Windows
 - [Windows Installer](#windows-installer) — automated installer build for Windows
 - [Project Structure](#project-structure) — source files and models
-- [Verification](#verification) — correctness testing results
-- [Performance](#performance) — benchmarks vs Python
+- [Verification](#verification) — agreement with the Python version
 - [Paper](#paper) — bioRxiv preprint link
 - [Links](#links) — related projects and license
 
@@ -141,7 +138,7 @@ FreeTrace localizes and tracks fluorescent particles in microscopy video data (T
   (default)    │         │       (NN α,K prediction)      │──► traces + diffusion
                │         │                                 │
                NO──────► │  segmentation ──► forecast      │
-  (--no-fbm)             │       (fixed α=1, K=0.5)       │──► traces only
+  (--no-fbm)             │       (fixed α=1, K=0.3)       │──► traces only
                          └─────────────────────────────────┘
 ```
 
@@ -175,22 +172,27 @@ cd /path/to/FreeTrace_cpp
 mkdir build && cd build && cmake .. && make -j$(nproc)
 ```
 
+> **ONNX Runtime download.** The release files on `github.com/microsoft/onnxruntime` were not reachable in December 2026 (404). The commands below take the same version (1.24.3) from the official NuGet packages, which are zip files, and arrange them as the `include/` and `lib/` folders that the build expects.
+
 **With fBm + GPU** (recommended):
 ```bash
-# Download and extract ONNX Runtime GPU
-wget https://github.com/microsoft/onnxruntime/releases/download/v1.24.3/onnxruntime-linux-x64-gpu-1.24.3.tgz
-tar xzf onnxruntime-linux-x64-gpu-1.24.3.tgz
+# Download ONNX Runtime GPU 1.24.3 (NuGet package, a zip file) and lay it out as include/ and lib/
+wget -O ort.zip https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.linux/1.24.3/microsoft.ml.onnxruntime.gpu.linux.1.24.3.nupkg
+mkdir -p onnxruntime/include onnxruntime/lib
+unzip -j ort.zip 'buildTransitive/native/include/*' -d onnxruntime/include
+unzip -j ort.zip 'runtimes/linux-x64/native/*' -d onnxruntime/lib
+ln -s libonnxruntime.so onnxruntime/lib/libonnxruntime.so.1
 
 # Install cuDNN 9 (required by ONNX Runtime GPU)
 pip install nvidia-cudnn-cu12
 
 # Build
 mkdir -p build_gpu && cd build_gpu
-cmake .. -DUSE_CUDA=ON -DUSE_ONNXRUNTIME=ON -DONNXRUNTIME_DIR=$(pwd)/../onnxruntime-linux-x64-gpu-1.24.3
+cmake .. -DUSE_CUDA=ON -DUSE_ONNXRUNTIME=ON -DONNXRUNTIME_DIR=$(pwd)/../onnxruntime
 make -j$(nproc)
 
 # Run (both ORT and cuDNN must be on LD_LIBRARY_PATH)
-export LD_LIBRARY_PATH=$(pwd)/../onnxruntime-linux-x64-gpu-1.24.3/lib:$(python3 -c "import nvidia.cudnn; print(nvidia.cudnn.__path__[0])")/lib:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$(pwd)/../onnxruntime/lib:$(python3 -c "import nvidia.cudnn; print(nvidia.cudnn.__path__[0])")/lib:$LD_LIBRARY_PATH
 ./freetrace video.tiff results/
 ```
 
@@ -202,13 +204,16 @@ export LD_LIBRARY_PATH=$(pwd)/../onnxruntime-linux-x64-gpu-1.24.3/lib:$(python3 
 
 **With fBm, CPU only** (no GPU needed):
 ```bash
-wget https://github.com/microsoft/onnxruntime/releases/download/v1.24.3/onnxruntime-linux-x64-1.24.3.tgz
-tar xzf onnxruntime-linux-x64-1.24.3.tgz
+wget -O ort.zip https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.3/microsoft.ml.onnxruntime.1.24.3.nupkg
+mkdir -p onnxruntime/include onnxruntime/lib
+unzip -j ort.zip 'build/native/include/*' -d onnxruntime/include
+unzip -j ort.zip 'runtimes/linux-x64/native/*' -d onnxruntime/lib
+ln -s libonnxruntime.so onnxruntime/lib/libonnxruntime.so.1
 mkdir build && cd build
-cmake .. -DUSE_ONNXRUNTIME=ON -DONNXRUNTIME_DIR=$(pwd)/../onnxruntime-linux-x64-1.24.3
+cmake .. -DUSE_ONNXRUNTIME=ON -DONNXRUNTIME_DIR=$(pwd)/../onnxruntime
 make -j$(nproc)
 
-export LD_LIBRARY_PATH=$(pwd)/../onnxruntime-linux-x64-1.24.3/lib:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$(pwd)/../onnxruntime/lib:$LD_LIBRARY_PATH
 ./freetrace video.tiff results/
 ```
 
@@ -230,14 +235,17 @@ mkdir build && cd build && cmake .. && make -j$(sysctl -n hw.ncpu)
 
 **With fBm** (CPU only — macOS has no CUDA):
 ```bash
-# Apple Silicon (Intel Mac: use onnxruntime-osx-x86_64-1.24.3.tgz instead)
-curl -LO https://github.com/microsoft/onnxruntime/releases/download/v1.24.3/onnxruntime-osx-arm64-1.24.3.tgz
-tar xzf onnxruntime-osx-arm64-1.24.3.tgz
+# Apple Silicon (the 1.24.3 package holds no library for Intel Macs)
+curl -fL -o ort.zip https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.3/microsoft.ml.onnxruntime.1.24.3.nupkg
+mkdir -p onnxruntime/include onnxruntime/lib
+unzip -j ort.zip 'build/native/include/*' -d onnxruntime/include
+unzip -j ort.zip 'runtimes/osx-arm64/native/*' -d onnxruntime/lib
+ln -s libonnxruntime.dylib onnxruntime/lib/libonnxruntime.1.24.3.dylib
 mkdir build && cd build
-cmake .. -DUSE_ONNXRUNTIME=ON -DONNXRUNTIME_DIR=$(pwd)/../onnxruntime-osx-arm64-1.24.3
+cmake .. -DUSE_ONNXRUNTIME=ON -DONNXRUNTIME_DIR=$(pwd)/../onnxruntime
 make -j$(sysctl -n hw.ncpu)
 
-export DYLD_LIBRARY_PATH=$(pwd)/../onnxruntime-osx-arm64-1.24.3/lib:$DYLD_LIBRARY_PATH
+export DYLD_LIBRARY_PATH=$(pwd)/../onnxruntime/lib:$DYLD_LIBRARY_PATH
 ./freetrace video.tiff results/
 ```
 
@@ -264,32 +272,32 @@ cd C:\path\to\FreeTrace_cpp
 mkdir build; cd build; cmake .. -G "Visual Studio 17 2022" "-DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake"; cmake --build . --config Release
 ```
 
-**With fBm (GPU):** requires [**CUDA Toolkit 12.x**](https://developer.nvidia.com/cuda-downloads) (install after VS 2022) and [**cuDNN 9.20+**](https://developer.nvidia.com/cudnn-downloads) (CUDA 12, Windows, Tarball). <!-- Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-17 11:00 -->
+**With fBm (GPU):** requires [**CUDA Toolkit 12.x**](https://developer.nvidia.com/cuda-downloads) (install after VS 2022) and [**cuDNN 9.20+**](https://developer.nvidia.com/cudnn-downloads) (CUDA 12, Windows, Tarball).
 ```powershell
-Invoke-WebRequest -Uri https://github.com/microsoft/onnxruntime/releases/download/v1.24.3/onnxruntime-win-x64-gpu-1.24.3.zip -OutFile ort.zip; tar -xf ort.zip; mkdir build; cd build; cmake .. -G "Visual Studio 17 2022" "-DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake" "-DUSE_ONNXRUNTIME=ON" "-DONNXRUNTIME_DIR=..\onnxruntime-win-x64-gpu-1.24.3"; cmake --build . --config Release; copy ..\onnxruntime-win-x64-gpu-1.24.3\lib\*.dll Release\
+Invoke-WebRequest -Uri https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/1.24.3/microsoft.ml.onnxruntime.gpu.windows.1.24.3.nupkg -OutFile ort.zip; Expand-Archive ort.zip ort_pkg; mkdir onnxruntime-win-x64-gpu-1.24.3\include, onnxruntime-win-x64-gpu-1.24.3\lib; copy ort_pkg\buildTransitive\native\include\* onnxruntime-win-x64-gpu-1.24.3\include\; copy ort_pkg\runtimes\win-x64\native\* onnxruntime-win-x64-gpu-1.24.3\lib\; mkdir build; cd build; cmake .. -G "Visual Studio 17 2022" "-DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake" "-DUSE_ONNXRUNTIME=ON" "-DONNXRUNTIME_DIR=..\onnxruntime-win-x64-gpu-1.24.3"; cmake --build . --config Release; copy ..\onnxruntime-win-x64-gpu-1.24.3\lib\*.dll Release\
 ```
 > **Important:** After extracting cuDNN, copy **all DLLs** from cuDNN's `bin/` folder into the `Release/` folder. Without this, you will get `cudnn64_9.dll not found` errors at runtime.
 
-> For CPU-only fBm, use `onnxruntime-win-x64-1.24.3.zip` instead.
+> For CPU-only fBm, use the package `microsoft.ml.onnxruntime` (same address with that name in both places; headers in `build\native\include`, libraries in `runtimes\win-x64\native`) instead.
 >
 > **Note:** CUDA 12.x requires Visual Studio 2022. Newer VS versions (2025/2026) are not yet supported by NVIDIA.
 
 ## Windows Installer
 
-For end-user distribution on Windows, an automated installer build script is provided. It downloads all dependencies (cuDNN, ONNX Runtime, vcpkg libraries, Inno Setup), builds `freetrace.exe` and `FreeTrace.exe` (GUI), and creates a self-contained installer.
+For end-user distribution on Windows, an automated installer build script is provided. It downloads its dependencies (cuDNN, vcpkg libraries, Inno Setup), builds `freetrace.exe` and `FreeTrace.exe` (GUI), and creates a self-contained installer. ONNX Runtime is the exception: its release files on GitHub were not reachable in December 2026, so put an unpacked copy (a folder `onnxruntime-win-x64-gpu-1.24.3` with `include\` and `lib\`, as made in the Windows build section above) into `installer\deps\` before running the script.
 
 **Prerequisites:** Visual Studio 2022 (C++), CMake, Python, Git, CUDA 12.x
 
 ```powershell
 cd installer
-.\build_installer.bat
+.\build_installer_rtx5000.bat
 ```
 
 The script performs 4 steps:
 1. **Build** `freetrace.exe` (C++ CLI binary via CMake/MSBuild)
 2. **Build** `FreeTrace.exe` (PyQt6 GUI via PyInstaller)
 3. **Stage** all files (executables, models, DLLs) into `installer_staging/`
-4. **Create** the installer via Inno Setup → `installer/FreeTrace_<version>_win64_setup.exe`
+4. **Create** the installer via Inno Setup → `installer/FreeTrace_<version>_RTX5000_win64_setup.exe`
 
 The resulting installer is fully self-contained — users only need an NVIDIA GPU driver.
 
@@ -307,6 +315,7 @@ FreeTrace_cpp/
 │   ├── localization.h       # Localization pipeline
 │   ├── tracking.h           # Tracking pipeline
 │   ├── nn_inference.h       # NN models and inference
+│   ├── nn_coreml.h          # CoreML inference interface (macOS)
 │   └── gpu_module.h         # GPU acceleration interface
 ├── src/
 │   ├── main.cpp             # CLI entry point
@@ -316,9 +325,10 @@ FreeTrace_cpp/
 │   ├── noise_map.cpp        # Noise of the image for the detection (measured in blocks)
 │   ├── cost_function.cpp    # Cost function for trajectory linking
 │   ├── localization.cpp     # Localization pipeline
-│   ├── tracking.cpp         # Tracking pipeline (~2900 lines)
+│   ├── tracking.cpp         # Tracking pipeline
 │   ├── nn_inference.cpp     # ONNX Runtime NN inference
 │   ├── nn_inference_stub.cpp# CPU-only fallback (no ONNX Runtime)
+│   ├── nn_coreml.mm         # CoreML inference (macOS, GPU / Neural Engine)
 │   ├── gpu_module.cu        # CUDA kernels
 │   └── gpu_module_stub.cpp  # CPU fallback (no CUDA)
 ├── models/
@@ -330,51 +340,16 @@ FreeTrace_cpp/
 ├── gui.py                   # FreeTrace GUI (PyQt6)
 ├── gui.spec                 # PyInstaller spec for FreeTrace.exe
 └── installer/
-    ├── build_installer.bat  # Automated Windows installer build
-    └── freetrace_installer.iss  # Inno Setup script
+    ├── build_installer_rtx5000.bat      # Automated Windows installer build (RTX 2000–5000)
+    ├── freetrace_installer_rtx5000.iss  # Inno Setup script for it
+    ├── build_installer.bat              # Earlier Windows build script
+    ├── freetrace_installer.iss          # Inno Setup script for it
+    └── build_macos_dmg.sh               # macOS app and .dmg build
 ```
 
 ## Verification
 
-Verified on 6 test datasets (100–501 frames, 120×110 to 512×512).
-
-**Localization** (6 samples × 6 configs = 36 tests, fixed batch_size=100):
-All matched detections show max position error < 0.00001 px. Count mismatches (1–3 detections per test) are caused by CuPy GPU vs CPU float arithmetic at NMS threshold boundaries — accepted as equivalent.
-
-**Tracking (fBm OFF)** — 6 samples × 2 jump configs (7, 10) = 12 tests:
-**12/12 perfect** — 100% point match, 100% trajectory match, 0.000000 px max diff.
-
-**Tracking (fBm ON, fixed jump)** — 6 samples × 2 jump configs (7, 10) = 12 tests:
-- jump=7: **6/6 perfect** — 100% point match, 100% trajectory match.
-- jump=10: **6/6 pass** — 99.8–100% point match. Minor trajectory splits/merges in dense regions due to TF vs ONNX float divergence (~1e-5 in alpha predictions).
-
-**Tracking (fBm ON, auto jump)** — 6 samples:
-**6/6 perfect** — 100% point match, 100% trajectory match, 0.000000 px max diff.
-
-## Performance
-
-Tracking benchmarks on 6 test datasets (Linux x86_64, NVIDIA GPU, depth=3, cutoff=3):
-
-**fBm OFF:**
-
-| Dataset | Frames | Python (s) | C++ (s) | Speedup |
-|---------|--------|-----------|---------|---------|
-| testsample0 (120×110, 500fr) | jump=7 | 4.1 | 1.0 | **4.1x** |
-| testsample4 (120×110, 501fr) | jump=10 | 12.8 | 4.2 | **3.0x** |
-| testsample5 (512×512, 100fr) | jump=7 | 23.3 | 7.0 | **3.3x** |
-| testsample5 (512×512, 100fr) | jump=10 | 28.0 | 8.9 | **3.1x** |
-
-**fBm ON:**
-
-| Dataset | Frames | Python (s) | C++ (s) | Speedup |
-|---------|--------|-----------|---------|---------|
-| testsample0 (120×110, 500fr) | jump=7 | 23.9 | 10.0 | **2.4x** |
-| testsample4 (120×110, 501fr) | jump=10 | 82.5 | 21.9 | **3.8x** |
-| testsample5 (512×512, 100fr) | jump=7 | 77.0 | 14.4 | **5.3x** |
-| testsample5 (512×512, 100fr) | jump=10 | 144.5 | 21.1 | **6.8x** |
-| testsample5 (512×512, 100fr) | jump=auto | 98.8 | 18.4 | **5.4x** |
-
-Speedup increases with larger datasets and jump thresholds. C++ batches NN calls efficiently via ONNX Runtime.
+Version 1.6.4.0 was compared with the Python version of [FreeTrace](https://github.com/JunwooParkSaribu/FreeTrace) on the test videos: both write the same localized spots, with positions that agree within 0.00004 px.
 
 ## Paper
 
@@ -386,6 +361,3 @@ Speedup increases with larger datasets and jump thresholds. C++ batches NN calls
 - **Author**: Junwoo PARK — Sorbonne Université
 - **License**: GPLv3+
 
----
-
-*This C++ port is developed by Claude (claude-opus-4-6, Anthropic AI) from the original Python/Cython codebase by Junwoo PARK.*
