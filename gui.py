@@ -1132,111 +1132,35 @@ def _run_multi_delta_scan(trajs, sigma_loc_rms_px, K, R, delta_max=None,
     }
 
 
-# Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
-def _recompute_bg_var_and_flux_from_tif(loc_df, tif_path, R_BG=6, R_SIGNAL=3):
-    """Recompute per-spot bg_var, bg_median, and integrated_flux from the raw TIFF.
-
-    Annulus background statistics around each detected spot:
-      - bg pixels: 13×13 patch around the spot (R_BG=6) with a central R_SIGNAL=3
-        disk masked out → annulus.
-      - bg_median = np.median(annulus); bg_var = np.var(annulus).
-      - integrated_flux = sum(window) − window.size · bg_median   (N_direct).
-
-    Returns dict of arrays aligned with loc_df rows, NaN where the patch can't be
-    cropped or fewer than 10 annulus pixels remain. Used to bypass the localiser's
-    own bg_var / integrated_flux columns when a raw TIFF is alongside the loc.csv,
-    so σ_loc matches the thesis convention (otherwise the localiser-saved values
-    underestimate bg_var → σ_loc is biased low → K is biased high).
-    """
-    import tifffile
-    imgs = tifffile.imread(tif_path)
-    if imgs.ndim == 2:
-        imgs = imgs[np.newaxis, ...]
-    T_im, H_im, W_im = imgs.shape
-    n = len(loc_df)
-    bg_var_arr = np.full(n, np.nan)
-    bg_med_arr = np.full(n, np.nan)
-    flux_arr = np.full(n, np.nan)
-    frames = loc_df['frame'].to_numpy(dtype=int)
-    xc = loc_df['x'].to_numpy(dtype=np.float64)
-    yc = loc_df['y'].to_numpy(dtype=np.float64)
-    ws = loc_df['window_size'].to_numpy(dtype=int)
-    for i in range(n):
-        f = frames[i] - 1
-        if not (0 <= f < T_im):
-            continue
-        cx = int(round(xc[i])); cy = int(round(yc[i]))
-        x0 = max(0, cx - R_BG); x1 = min(W_im, cx + R_BG + 1)
-        y0 = max(0, cy - R_BG); y1 = min(H_im, cy + R_BG + 1)
-        patch = imgs[f, y0:y1, x0:x1].astype(np.float64)
-        yy, xx = np.mgrid[y0:y1, x0:x1]
-        r2 = (xx - cx) ** 2 + (yy - cy) ** 2
-        bg_pix = patch[r2 > R_SIGNAL ** 2]
-        if bg_pix.size < 10:
-            continue
-        bg_med = float(np.median(bg_pix))
-        bg_med_arr[i] = bg_med
-        bg_var_arr[i] = float(np.var(bg_pix))
-        w = int(ws[i]); r = w // 2
-        x0w = max(0, cx - r); x1w = min(W_im, cx + r + 1)
-        y0w = max(0, cy - r); y1w = min(H_im, cy + r + 1)
-        wp = imgs[f, y0w:y1w, x0w:x1w].astype(np.float64)
-        flux_arr[i] = float(wp.sum() - wp.size * bg_med)
-    return dict(bg_var=bg_var_arr, bg_median=bg_med_arr, integrated_flux=flux_arr)
-
-
-def _find_sibling_tif(loc_path, traces_path, video_name):
-    """Search for a TIFF matching <video_name> next to loc.csv or traces.csv."""
-    candidates = []
-    for ext in ('.tif', '.tiff'):
-        for d in {os.path.dirname(loc_path), os.path.dirname(traces_path)}:
-            candidates.append(os.path.join(d, video_name + ext))
-    for c in candidates:
-        if os.path.exists(c):
-            return c
-    return None
-# End modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
 
 
 def _compute_sigma_loc_per_spot(loc_df):
-    """Per-spot localisation precision (sigma_loc, in pixels) from a _loc.csv DataFrame.
+    """Per-spot localisation precision (sigma_loc, in pixels) from a _loc.csv DataFrame of FreeTrace >= 1.6.4.0.
 
-    Per-spot σ_loc CRLB (Mortensen-style with capture correction):
-      1. Capture-corrected total photon count: I_tot = integrated_flux / capture
-         where capture = erf(r/(σx√2)) * erf(r/(σy√2)), r = window_size/2, clipped to [0.5,1].
-      2. Per-spot 2x2 positional Fisher info via analytic ∂μ/∂x, ∂μ/∂y on the fit window,
-         using bg_var as the per-pixel noise variance.
-      3. Inversion → var_x, var_y; σ_loc = 0.5*(σx + σy) (isotropic average).
+    Cramér-Rao bound of the position of the fitted Gaussian, from the fit's own columns:
+      A = |amp| (height of the Gaussian; the sign only tells a bright from a dark spot), s = noise_sd (standard
+      deviation of the noise of one pixel, measured by the fit), u = xvar, v = yvar, rho.
+      1. Model at the offset (n, m) from the centre: mu = B + A exp(-Q),
+         Q = (n^2/u + m^2/v - 2 rho n m / sqrt(u v)) / (2 (1 - rho^2)).
+      2. Fisher information of the centre over the fit window:
+         Ixx = sum (dmu/dx)^2 / s^2, Iyy = sum (dmu/dy)^2 / s^2, Ixy = sum (dmu/dx)(dmu/dy) / s^2.
+      3. Inversion -> var_x, var_y; sigma_loc = 0.5 * (sqrt(var_x) + sqrt(var_y)).
 
-    Requires columns: x, y, xvar, yvar, rho, window_size, bg_var, integrated_flux.
-    Returns dict with per-spot arrays:  // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
-        sigma_loc_px : σ_loc (pixels) — NaN where the fit is invalid
-        I_tot        : capture-corrected total photons (ADU)
-        bg_var       : per-pixel background variance (raw ADU²)
-        psf_sigma_px : 0.5*(σx + σy) of the fitted PSF in pixels
-    For backward compatibility callers can wrap with .get('sigma_loc_px') or pass the
-    dict to np.asarray (which yields the dict, not the array — callers must extract).
+    Requires columns: x, y, xvar, yvar, rho, window_size, amp, noise_sd.
+    Returns dict with per-spot arrays:
+        sigma_loc_px : sigma_loc (pixels), NaN where the fit gives no value
+        I_tot        : volume of the fitted Gaussian, A 2 pi sx sy sqrt(1 - rho^2) (camera units)
+        noise_var    : noise_sd^2, variance of the noise of one pixel (camera units squared)
+        psf_sigma_px : 0.5 * (sx + sy) of the fitted Gaussian in pixels
     """
-    try:
-        from scipy.special import erf
-    except Exception:
-        n0 = len(loc_df)
-        nan_arr = np.full(n0, np.nan)
-        return dict(sigma_loc_px=nan_arr, I_tot=nan_arr, bg_var=nan_arr, psf_sigma_px=nan_arr)
-
     xc = loc_df['x'].to_numpy(dtype=np.float64)
     yc = loc_df['y'].to_numpy(dtype=np.float64)
     xv = loc_df['xvar'].to_numpy(dtype=np.float64)
     yv = loc_df['yvar'].to_numpy(dtype=np.float64)
     rho = loc_df['rho'].to_numpy(dtype=np.float64)
     ws_arr = loc_df['window_size'].to_numpy(dtype=np.int32)
-    bg_var = loc_df['bg_var'].to_numpy(dtype=np.float64)
-    flux = loc_df['integrated_flux'].to_numpy(dtype=np.float64)
-    # A dark spot of an interferometric video has a negative amplitude and a negative flux: the flux is counted in
-    # the sign of the amplitude (the precision depends on the size of the spot, not on its sign). A file without the
-    # column 'amp' (before version 1.6.4) holds bright spots only.
-    if 'amp' in loc_df.columns:
-        flux = np.where(loc_df['amp'].to_numpy(dtype=np.float64) < 0, -flux, flux)
+    amp = np.abs(loc_df['amp'].to_numpy(dtype=np.float64))
+    noise_var = loc_df['noise_sd'].to_numpy(dtype=np.float64) ** 2
 
     n = len(loc_df)
     sig_loc_px = np.full(n, np.nan)
@@ -1246,25 +1170,18 @@ def _compute_sigma_loc_per_spot(loc_df):
         u = xv[i]; v = yv[i]; r_ = rho[i]
         if not (u > 0 and v > 0):
             continue
-        if not (np.isfinite(bg_var[i]) and bg_var[i] > 0):
+        if not (np.isfinite(noise_var[i]) and noise_var[i] > 0):
             continue
-        if not np.isfinite(flux[i]):
+        if not (np.isfinite(amp[i]) and amp[i] > 0):
+            continue
+        k = 1.0 - r_ * r_
+        if not k > 0:
             continue
         sx = np.sqrt(u); sy = np.sqrt(v)
         psf_sigma_px[i] = 0.5 * (sx + sy)
-        # Capture-fraction correction (window may truncate Gaussian tails)
-        w = int(ws_arr[i]); r_half = w / 2.0
-        cap = float(erf(r_half / (sx * np.sqrt(2.0))) * erf(r_half / (sy * np.sqrt(2.0))))
-        cap = max(0.5, min(1.0, cap))
-        I_tot = flux[i] / cap
-        if not (I_tot > 0):
-            continue
-        I_tot_arr[i] = I_tot
+        I_tot_arr[i] = amp[i] * 2.0 * np.pi * sx * sy * np.sqrt(k)
 
-        k = 1.0 - r_ * r_
-        if k <= 0:
-            continue
-
+        w = int(ws_arr[i])
         cx_int = int(round(xc[i]))
         cy_int = int(round(yc[i]))
         nn = np.arange(cx_int - w // 2, cx_int + w // 2 + 1) - xc[i]   # column offsets
@@ -1272,10 +1189,10 @@ def _compute_sigma_loc_per_spot(loc_df):
         N_grid, M_grid = np.meshgrid(nn, mm, indexing='xy')
         Q = 0.5 / k * (N_grid ** 2 / u + M_grid ** 2 / v
                        - 2.0 * r_ * N_grid * M_grid / (sx * sy))
-        mu_star = (I_tot / (2.0 * np.pi * sx * sy * np.sqrt(k))) * np.exp(-Q)
+        mu_star = amp[i] * np.exp(-Q)
         dmu_dx = mu_star / k * (N_grid / u - r_ * M_grid / (sx * sy))
         dmu_dy = mu_star / k * (M_grid / v - r_ * N_grid / (sx * sy))
-        inv_sn2 = 1.0 / bg_var[i]
+        inv_sn2 = 1.0 / noise_var[i]
         Ixx = inv_sn2 * np.sum(dmu_dx * dmu_dx)
         Iyy = inv_sn2 * np.sum(dmu_dy * dmu_dy)
         Ixy = inv_sn2 * np.sum(dmu_dx * dmu_dy)
@@ -1285,7 +1202,7 @@ def _compute_sigma_loc_per_spot(loc_df):
             var_y = Ixx / det
             sig_loc_px[i] = 0.5 * (np.sqrt(var_x) + np.sqrt(var_y))
     return dict(sigma_loc_px=sig_loc_px, I_tot=I_tot_arr,
-                bg_var=bg_var, psf_sigma_px=psf_sigma_px)
+                noise_var=noise_var, psf_sigma_px=psf_sigma_px)
 
 
 def _preprocess_for_stats(data, pixelmicrons, framerate, cutoff_min=3, cutoff_max=99999,  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
@@ -1721,7 +1638,7 @@ class AdvStatsWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic
 
     Multi-Δ scan operates on raw pixel-coordinate trajectories (cauchy_fit's K is in
     px²/frame^(2H), σ_loc in pixels, R unitless). Skipped per-dataset when σ_loc_rms_px
-    is None (i.e. the sibling _loc.csv lacks bg_median/bg_var/integrated_flux columns).
+    is None (i.e. the sibling _loc.csv lacks the amp/noise_sd columns).
     """  # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
     progress = pyqtSignal(int, str)
     finished = pyqtSignal(list)
@@ -4784,11 +4701,9 @@ class FreeTraceGUI(QMainWindow):
             "H and K distributions require <code>_diffusion.csv</code>.</p>"
             "<p><b>Advanced Stats tab</b> — Requires <code>_traces.csv</code>; "  # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
             "auto-pairs a sibling <code>_loc.csv</code> for the noise-aware panels "
-            "(skipped silently when <code>bg_median</code>/<code>bg_var</code>/"
-            "<code>integrated_flux</code> are missing — re-run localisation with the "
-            "current FreeTrace to enable). A sibling TIFF, when present, recomputes "
-            "<code>bg_var</code>/<code>integrated_flux</code> via the thesis-style "
-            "annulus convention. <code>_diffusion.csv</code> is not used.</p>"
+            "(they need the columns <code>amp</code> and <code>noise_sd</code>, written "
+            "since FreeTrace 1.6.4.0; for an older file, localize again or type σ_loc by "
+            "hand). <code>_diffusion.csv</code> is not used.</p>"
             "<h3 style='color:#66ccff;'>Key Concepts</h3>"
             "<p><b>Consecutive frames only (Δt = 1)</b> — Jump distance, mean jump distance, "
             "1D displacement, 1D displacement ratio, and angle distributions use only steps "
@@ -6147,18 +6062,18 @@ class FreeTraceGUI(QMainWindow):
         self._adv_stats_load_btn.clicked.connect(self._on_adv_stats_load_data)
         row1.addWidget(self._adv_stats_load_btn)
 
-        # σ_loc spinbox — auto-filled on data load from loc.csv / TIFF, user-editable.
+        # σ_loc spinbox — auto-filled on data load from loc.csv, user-editable.
         row1.addWidget(QLabel("σ_loc:"))
         self._adv_stats_sigma_loc = QDoubleSpinBox()
-        self._adv_stats_sigma_loc.setRange(0.0, 5.0)
+        self._adv_stats_sigma_loc.setRange(0.0, 100.0)
         self._adv_stats_sigma_loc.setDecimals(4)
         self._adv_stats_sigma_loc.setSingleStep(0.001)
         self._adv_stats_sigma_loc.setValue(0.0)
         self._adv_stats_sigma_loc.setSuffix(" px")
         self._adv_stats_sigma_loc.setToolTip(
             "Localisation precision σ_loc (pixels) used as plug-in for the corrected\n"
-            "Cauchy multi-Δ scan and K_estim. Auto-filled on data load from loc.csv\n"
-            "(or sibling TIFF, thesis-style annulus). Edit to override."
+            "Cauchy multi-Δ scan and K_estim. Auto-filled on data load from the columns\n"
+            "amp and noise_sd of the _loc.csv (FreeTrace 1.6.4.0 or later). Edit to override."
         )
         row1.addWidget(self._adv_stats_sigma_loc)
 
@@ -6973,6 +6888,9 @@ class FreeTraceGUI(QMainWindow):
             return
         paths = sorted(paths)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
         self._adv_stats_datasets.clear()
+        # the box is filled again from the files loaded now: a value left by the data loaded before must not
+        # be applied to them (a file without amp / noise_sd leaves it at 0 = no sigma_loc)
+        self._adv_stats_sigma_loc.setValue(0.0)
         for p in paths:
             self._load_adv_stats_data_from_file(p)
         self._adv_stats_datasets.sort(key=lambda ds: ds['video_name'])
@@ -6989,12 +6907,14 @@ class FreeTraceGUI(QMainWindow):
         if n > 0:  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
             total_traj = sum(ds['traces_df']['traj_idx'].nunique() for ds in self._adv_stats_datasets)
             # Per-dataset CRLB-column availability + σ_loc summary (added 2026-04-28).
-            # Corrected Cauchy multi-Δ requires the bg_median/bg_var/integrated_flux columns,
-            # which only the latest FreeTrace localisation produces.
+            # Corrected Cauchy multi-Δ requires the amp/noise_sd columns of the _loc.csv,
+            # which FreeTrace writes since 1.6.4.0.
             datasets_with_crlb = [ds for ds in self._adv_stats_datasets if ds.get('has_crlb_cols')]
             n_with_crlb = len(datasets_with_crlb)
             if n_with_crlb == 0:
-                crlb_msg = "  No CRLB columns found — re-run localisation with current FreeTrace to enable corrected Cauchy."
+                crlb_msg = ("  No σ_loc: the _loc.csv is missing or has no amp / noise_sd columns (written since "
+                            "FreeTrace 1.6.4.0). Localize again with the current FreeTrace, or type σ_loc by hand, "
+                            "to enable the corrected Cauchy.")
             else:
                 # Aggregate σ_loc across the videos that have it
                 all_sigma_px = np.concatenate([
@@ -7006,12 +6926,17 @@ class FreeTraceGUI(QMainWindow):
                     med_nm = float(np.median(all_sigma_px)) * px_um * 1000.0
                     rms_nm = float(np.sqrt(np.mean(all_sigma_px ** 2))) * px_um * 1000.0
                     sigma_str = f"σ_loc median={med_nm:.1f} nm, RMS={rms_nm:.1f} nm"
+                    # an RMS carried by a few spots, or larger than 2 pixels, is not a usable precision: say so
+                    med_px = float(np.median(all_sigma_px)); rms_px = float(np.sqrt(np.mean(all_sigma_px ** 2)))
+                    if rms_px > 2.0 or rms_px > 3.0 * med_px:
+                        sigma_str += (f" — WARNING: the RMS ({rms_px:.3g} px) is unusually large against the median "
+                                      f"({med_px:.3g} px); check σ_loc before trusting the corrected analysis")
                 else:
                     sigma_str = "σ_loc unavailable"
                 if n_with_crlb == n:
-                    crlb_msg = f"  CRLB columns present — corrected Cauchy enabled ({sigma_str})."
+                    crlb_msg = f"  σ_loc from amp / noise_sd — corrected Cauchy enabled ({sigma_str})."
                 else:
-                    crlb_msg = f"  CRLB columns present in {n_with_crlb}/{n} videos ({sigma_str})."
+                    crlb_msg = f"  σ_loc from amp / noise_sd in {n_with_crlb}/{n} videos ({sigma_str})."
             if n == 1:
                 fname = self._adv_stats_datasets[0]['video_name']
                 self._adv_stats_info_label.setText(
@@ -7075,7 +7000,7 @@ class FreeTraceGUI(QMainWindow):
             if os.path.exists(loc_path):
                 try:
                     loc_df = pd.read_csv(loc_path)
-                    has_crlb_cols = {'bg_median', 'bg_var', 'integrated_flux'}.issubset(loc_df.columns)
+                    has_crlb_cols = {'amp', 'noise_sd'}.issubset(loc_df.columns)     # written since FreeTrace 1.6.4.0
                     if has_crlb_cols:
                         # If the traces file is a subset of the parent loc file (ROI / class
                         # export), filter loc rows to only those that survived into the
@@ -7098,22 +7023,9 @@ class FreeTraceGUI(QMainWindow):
                                     loc_df = loc_df.iloc[mask].reset_index(drop=True)
                             except Exception:
                                 pass
-                        # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
-                        # Override loc.csv bg_var / integrated_flux with thesis-style annulus
-                        # values when a raw TIFF is alongside, so σ_loc matches the thesis CRLB.
+                        # sigma_loc comes from the fit's own columns (amp, noise_sd) alone: no value of the
+                        # background ring, no flux and no reading of the video.
                         crlb_source = "loc.csv"
-                        tif_path = _find_sibling_tif(loc_path, traces_path, video_name)
-                        if tif_path is not None:
-                            try:
-                                rec = _recompute_bg_var_and_flux_from_tif(loc_df, tif_path)
-                                loc_df = loc_df.copy()
-                                loc_df['bg_var'] = rec['bg_var']
-                                loc_df['bg_median'] = rec['bg_median']
-                                loc_df['integrated_flux'] = rec['integrated_flux']
-                                crlb_source = f"TIFF ({os.path.basename(tif_path)})"
-                            except Exception as _e:
-                                crlb_source = f"loc.csv (TIFF recompute failed: {_e})"
-                        # End modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
                         sl_data = _compute_sigma_loc_per_spot(loc_df)
                         sigma_loc_px = sl_data['sigma_loc_px']
                         I_tot_arr = sl_data['I_tot']
@@ -7143,7 +7055,7 @@ class FreeTraceGUI(QMainWindow):
                 'sigma_loc_px': sigma_loc_px,                  # per-spot, may be None
                 'sigma_loc_median_px': sigma_loc_median_px,
                 'sigma_loc_rms_px': sigma_loc_rms_px,
-                'I_tot_arr': I_tot_arr,                        # capture-corrected photons per spot
+                'I_tot_arr': I_tot_arr,                        # volume of the fitted Gaussian per spot
                 'psf_sigma_px_arr': psf_sigma_px_arr,           # PSF size per spot (for Thompson line)
                 # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
                 'crlb_source': crlb_source if has_crlb_cols else None,
@@ -7429,7 +7341,7 @@ class FreeTraceGUI(QMainWindow):
             # ---- Corrected Cauchy multi-Δ scan: Ĥ(Δ) per state ---- // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
             # Phase 3 step 3d: noise-aware H estimator from per-Δ ratio chains.
             # Skipped per-dataset when σ_loc could not be computed (e.g. _loc.csv lacks
-            # bg_median/bg_var/integrated_flux), or when MSD(τ=1) ≤ ~1.5·2σ_loc² (noise
+            # amp/noise_sd), or when MSD(τ=1) ≤ ~1.5·2σ_loc² (noise
             # floor — the corrected fit cannot recover H from pure noise).
             # Always render a diagnostic panel showing MSD(τ=1) vs the noise floor when
             # σ_loc is available, so the user can see WHY a scan was skipped.
@@ -7450,7 +7362,7 @@ class FreeTraceGUI(QMainWindow):
                     sigma_loc_px_arr = ds.get('sigma_loc_px')
                     I_tot_arr = ds.get('I_tot_arr')
                     psf_sigma_px_arr = ds.get('psf_sigma_px_arr')
-                    bg_var_arr = ds['loc_df']['bg_var'].to_numpy() if (ds.get('loc_df') is not None and 'bg_var' in ds['loc_df'].columns) else None
+                    bg_var_arr = (ds['loc_df']['noise_sd'].to_numpy(dtype=np.float64) ** 2) if (ds.get('loc_df') is not None and 'noise_sd' in ds['loc_df'].columns) else None
 
                     # 3-column layout: scatter | bar | stats text
                     fig_nf = Figure(figsize=(13, 4.5), dpi=100, constrained_layout=True)
@@ -7485,7 +7397,7 @@ class FreeTraceGUI(QMainWindow):
                                     ax_sc.plot(Ngrid, s_nm_med / np.sqrt(Ngrid), 'k--', lw=0.8,
                                                 label='shot-noise s/√N')
                             ax_sc.set_xscale('log'); ax_sc.set_yscale('log')
-                            ax_sc.set_xlabel('I (ADU)')
+                            ax_sc.set_xlabel('I = volume of the fitted Gaussian (camera units)')
                             ax_sc.set_ylabel('σ_loc (nm)')
                             ax_sc.set_title(f'Per-spot CRLB σ_loc vs I — {name}')
                             ax_sc.grid(True, alpha=0.3, which='both')
@@ -8334,8 +8246,8 @@ class FreeTraceGUI(QMainWindow):
 <h2>Advanced Stats — panel guide</h2>
 <p>Each Run produces a stack of collapsible panels in the order below. Sections that
 require σ_loc (per-spot CRLB) are skipped when the loaded <code>_loc.csv</code> lacks
-<code>bg_median</code> / <code>bg_var</code> / <code>integrated_flux</code> — re-run
-localisation with the current FreeTrace to enable them.</p>
+the columns <code>amp</code> / <code>noise_sd</code> (written since FreeTrace 1.6.4.0) and
+no σ_loc is typed by hand — localize again with the current FreeTrace to enable them.</p>
 <p><b>Note on Ĥ-snap for n_eff and CRLB.</b> The Tier-3 corrected-Cauchy n_eff
 and σ_Ĥ_CRLB use Monte-Carlo-tabulated H-score covariance tables at H ∈
 {0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875}. The fitted Ĥ at each Δ is snapped
@@ -8474,13 +8386,13 @@ not here.</p>
 <h3>Toolbar fields</h3>
 <ul>
   <li><b>Load Data</b>: pick a <code>_traces.csv</code>; the GUI auto-pairs with
-      a sibling <code>_loc.csv</code> (or its parent for ROI / region exports) and a
-      sibling TIFF (when present, used to recompute <code>bg_var</code> /
-      <code>integrated_flux</code> with the thesis-style annulus convention).</li>
+      a sibling <code>_loc.csv</code> (or its parent for ROI / region exports).</li>
   <li><b>σ_loc</b>: localisation precision in pixels, used as the noise plug-in for
-      both K_estim and the multi-Δ Cauchy fit. Auto-filled on data load from the
-      computed CRLB rms; can be edited to override (e.g., to plug in a fiducial-bead
-      calibration or to match the thesis value).</li>
+      both K_estim and the multi-Δ Cauchy fit. Auto-filled on data load: for each spot
+      the Cramér–Rao bound of the position of the fitted Gaussian, from its height
+      (<code>amp</code>), its widths and the noise of the fit (<code>noise_sd</code>);
+      the box holds the root mean square over the spots. Can be edited to override (e.g., to plug in a fiducial-bead
+      calibration).</li>
   <li><b>Pixel size (μm/px)</b>, <b>Frame rate (s)</b>: scaling for displacements
       and times in the 1D Displacement / TA-MSD plots only — the multi-Δ scan and
       K_estim are computed in raw pixel/frame units.</li>
