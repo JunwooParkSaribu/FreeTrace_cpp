@@ -7,10 +7,10 @@ This C++ implementation is developed by **Claude** (claude-opus-4-6, Anthropic A
 **Data privacy:** FreeTrace runs entirely on your local machine. No data is transmitted to any external server.
 
 > **Standalone installer (GPU):** Download the self-contained installer — no compilation or dependency installation required: <!-- Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-17 11:00 -->
-> - **Windows (NVIDIA GPU recommended):** **[Download FreeTrace](https://psilo.sorbonne-universite.fr/public.php/dav/files/yxwmD6TD4CX56kW/?accept=zip)** (RTX 2000 / 3000 / 4000 / 5000 series, cuDNN 9.20) <!-- Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-05-02 -->
-> - **Mac (Apple Silicon — Apple Neural Engine):** **[Download FreeTrace for macOS](https://psilo.sorbonne-universite.fr/public.php/dav/files/KHzjnNqSrSqJqWd/?accept=zip)**
+> - **Windows (NVIDIA GPU recommended):** **[Download FreeTrace](https://doi.org/10.5281/zenodo.13336251)** (RTX 2000 / 3000 / 4000 / 5000 series, cuDNN 9.20)
+> - **Mac (Apple Silicon — Apple Neural Engine):** **[Download FreeTrace for macOS](https://doi.org/10.5281/zenodo.13336251)**
 
-> **Don't have a GPU? Run it on CPU:** Download a pre-built binary from the [Releases page](https://github.com/JunwooParkSaribu/FreeTrace_cpp/releases) — no compilers needed. Available for Linux, macOS (Apple Silicon), and Windows. <!-- Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16 -->
+> **Don't have a GPU? Run it on CPU:** Download a pre-built binary from the [Releases page](https://github.com/JunwooParkSaribu/FreeTrace_cpp/releases) — no compilers needed. Available for Linux, macOS (Apple Silicon), and Windows (the latest pre-built CPU binaries are those of version 1.6.3.0).
 
 ## Motivation and Reflection (Edited by the author)
 
