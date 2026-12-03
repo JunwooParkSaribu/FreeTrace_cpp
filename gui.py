@@ -5595,7 +5595,8 @@ class FreeTraceGUI(QMainWindow):
                     return np.geomspace(vmin, vmax, n_bins + 1)
                 return np.linspace(vmin, vmax, n_bins + 1)
             return n_bins
-        common_bins['H'] = _common_edges('H', lambda r: r['analysis_data1']['H'] if 'H' in r['analysis_data1'].columns else pd.Series(dtype=float), 50)
+        # H lies between 0 and 1 for every dataset: a fixed range with bins 0.02 wide, so that histograms compare
+        common_bins['H'] = np.linspace(0.0, 1.0, 51)
         common_bins['K'] = _common_edges('K', lambda r: r['analysis_data1']['K'][r['analysis_data1']['K'] > 0] if 'K' in r['analysis_data1'].columns else pd.Series(dtype=float), 50, log_scale=True)
         common_bins['mean_jump_d'] = _common_edges('mean_jump_d', lambda r: r['analysis_data1']['mean_jump_d'], 50)
         common_bins['2d_displacement'] = _common_edges('2d_displacement', lambda r: r['analysis_data2']['2d_displacement'], 50)
@@ -5751,6 +5752,7 @@ class FreeTraceGUI(QMainWindow):
                                      label=_ds_label(r, st), alpha=0.5, **_hist_kwargs(subset, 'data1'))
                         stat_lines.append((_ds_label(r, st) or '', color, subset['H'].mean(), subset['H'].std()))
                         plotted = True
+                ax.set_xlim(0.0, 1.0)
                 ax.set_xlabel('H')
                 ax.set_ylabel(hist_ylabel)
                 ax.set_title('H Distribution')
