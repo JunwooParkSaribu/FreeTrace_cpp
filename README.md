@@ -95,18 +95,21 @@ freetrace::run_tracking("output_dir/input_loc.csv", "output_dir/", 100, config);
 
 FreeTrace includes a graphical interface built with PyQt6. The GUI wraps the command-line binary, providing file/batch selection, parameter controls, real-time progress tracking, and result visualization.
 
-**Running the GUI:**
+**Running the GUI:** <!-- Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03 -->
 ```bash
-pip install PyQt6
+pip install PyQt6 numpy pandas scipy matplotlib seaborn tifffile nd2
 python gui.py
 ```
+(`google-genai` is needed only for the optional, experimental chat panel.)
 
 **Building a standalone executable (Windows):**
 ```bash
-pip install pyinstaller PyQt6
+pip install pyinstaller PyQt6 numpy pandas scipy matplotlib seaborn tifffile nd2 google-genai
 python -m PyInstaller gui.spec --noconfirm --clean
 # Output: dist/FreeTrace.exe
 ```
+
+**Building the macOS app (.dmg):** run `installer/build_macos_dmg.sh` from a Python environment that has all of the packages above (for example a virtual environment). The script stops with an error if one of them is missing, instead of building an app that cannot start. <!-- Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03 -->
 
 The GUI automatically finds the `freetrace` binary in the same directory, `build_gpu/`, `build/`, or system PATH (GPU build is preferred over CPU).
 

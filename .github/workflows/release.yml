@@ -56,7 +56,12 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           brew install libtiff libpng
-          pip3 install pyinstaller PyQt6 --break-system-packages 2>/dev/null || pip3 install pyinstaller PyQt6
+          # Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03
+          # All GUI packages (as in installer/build_macos_dmg.sh); PyQt6 alone gives an app that cannot start
+          GUI_PIP="pyinstaller PyQt6 scipy numpy pandas tifffile nd2 google-genai matplotlib seaborn"
+          python3 -m pip install $GUI_PIP --break-system-packages 2>/dev/null || python3 -m pip install $GUI_PIP
+          python3 -c "import PyInstaller, PyQt6, numpy, pandas, scipy, matplotlib, seaborn, tifffile, nd2"
+          # Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03
 
       - name: Install dependencies (Windows) # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-14
         if: runner.os == 'Windows'
@@ -144,6 +149,14 @@ jobs:
             echo "ERROR: GUI app build failed"
             exit 1
           fi
+          # Check that the GUI packages really are inside the app # Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03
+          BUNDLE_LIST="$(python3 -m PyInstaller.utils.cliutils.archive_viewer -l -r -b dist/FreeTrace.app/Contents/MacOS/FreeTrace 2>&1 || true)"
+          for mod in PyQt6 numpy pandas scipy matplotlib seaborn tifffile nd2; do
+            if ! grep -q -E "(^|[[:space:]'\"])${mod}(\.|[[:space:]'\"]|$)" <<< "$BUNDLE_LIST"; then
+              echo "ERROR: '$mod' is missing from the built app"
+              exit 1
+            fi
+          done # Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03
 
           # Bundle binary, models, libs inside .app
           APP="dist/FreeTrace.app"

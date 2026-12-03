@@ -85,9 +85,29 @@ if command -v iconutil &>/dev/null && [ -f "$PROJECT_DIR/icon/freetrace_icon.png
 fi
 
 # Build GUI with PyInstaller
+# Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03
+# Every package gui.py needs must be importable by the python3 that runs PyInstaller:
+# a missing one only gives a PyInstaller warning, and the windowed app then quits at
+# start-up without any message (the first v1.6.4.0 build had no matplotlib or seaborn).
+GUI_PIP_PACKAGES="pyinstaller PyQt6 scipy numpy pandas tifffile nd2 google-genai matplotlib seaborn"
+GUI_REQUIRED="PyQt6 numpy pandas scipy matplotlib seaborn tifffile nd2"  # start-up + reading videos
+GUI_OPTIONAL="google.genai"                                               # experimental chat only
 APP_BUILT=false
 if command -v python3 &>/dev/null; then
-    python3 -m pip install pyinstaller PyQt6 scipy numpy pandas tifffile nd2 google-genai --quiet 2>/dev/null || true # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-22
+    echo "Python for the GUI build: $(command -v python3) ($(python3 --version 2>&1))"
+    # shellcheck disable=SC2086  # the package list is meant to be split into words
+    python3 -m pip install $GUI_PIP_PACKAGES --quiet || echo "WARNING: pip install failed; checking the imports anyway."
+    for mod in PyInstaller $GUI_REQUIRED; do
+        if ! python3 -c "import $mod" 2>/dev/null; then
+            echo "ERROR: $(command -v python3) cannot import '$mod': the app would not start."
+            echo "       Activate a Python environment that has all GUI packages and run this script again."
+            exit 1
+        fi
+    done
+    for mod in $GUI_OPTIONAL; do
+        python3 -c "import $mod" 2>/dev/null || echo "WARNING: '$mod' is not importable: the optional chat panel will not work."
+    done
+    # Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03
     cd "$PROJECT_DIR"
     if python3 -m PyInstaller gui_macos.spec --noconfirm --clean 2>&1; then
         if [ -d "$PROJECT_DIR/dist/FreeTrace.app" ]; then
@@ -102,6 +122,17 @@ if [ "$APP_BUILT" = false ]; then
     rm -rf "$PROJECT_DIR/dist" "$PROJECT_DIR/build"
     exit 1
 fi
+
+# Check that the GUI packages really are inside the app (list PyInstaller's archive) # Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03
+BUNDLE_LIST="$(python3 -m PyInstaller.utils.cliutils.archive_viewer -l -r -b "$PROJECT_DIR/dist/FreeTrace.app/Contents/MacOS/FreeTrace" 2>&1 || true)"
+for mod in $GUI_REQUIRED; do
+    if ! grep -q -E "(^|[[:space:]'\"])${mod}(\.|[[:space:]'\"]|$)" <<< "$BUNDLE_LIST"; then
+        echo "ERROR: '$mod' is missing from the built app: it would not start."
+        rm -rf "$PROJECT_DIR/dist" "$PROJECT_DIR/build"
+        exit 1
+    fi
+done
+echo "Bundle check passed: $GUI_REQUIRED are inside the app." # Modified by Claude (claude-opus-5-5, Anthropic AI) - 2026-12-03
 
 # --- Step 4: Bundle everything inside the .app ---
 echo "Bundling binary, models, and libraries inside .app..."
