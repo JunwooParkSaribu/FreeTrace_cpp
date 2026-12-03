@@ -265,7 +265,7 @@ class FreeTraceWorker(QThread):
             popen_kwargs = dict(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
+                text=True, errors="replace",
                 bufsize=1,
                 env=env,
             )
@@ -279,7 +279,12 @@ class FreeTraceWorker(QThread):
                 if pfn:
                     popen_kwargs["preexec_fn"] = pfn
 
+            if self._cancel:                              # Stop was pressed before the program was started
+                self.finished.emit(False, "Cancelled by user.")
+                return
             self._process = subprocess.Popen(cmd, **popen_kwargs)
+            if self._cancel:                              # ... or in the very moment it was started
+                self.cancel()
             _attach_job_object(self._process)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
 
             # Register atexit handler so subprocess is killed even on unexpected exit
@@ -446,7 +451,7 @@ def _exit_reason(returncode, what="The run"):
 # Preview worker — runs localization on first N frames via C++ binary
 # ---------------------------------------------------------------------------
 class PreviewWorker(QThread):
-    """Run C++ localization on the N middle frames of the video for quick preview."""
+    """Run C++ localisation on the N middle frames of the video for quick preview."""
     log = pyqtSignal(str)
     progress = pyqtSignal(int)          # percent 0-100
     finished = pyqtSignal(bool, str)    # success, message
@@ -460,6 +465,25 @@ class PreviewWorker(QThread):
         self.psf_sigma = psf_sigma
         self.threshold = threshold
         self.n_frames = n_frames
+        self._proc = None
+        self._cancel = False
+
+    def cancel(self):
+        """Stops the Preview: the program started for it is ended (it is not in a process group of its own, so
+        only this one process is addressed)."""
+        self._cancel = True
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            except OSError:
+                pass
 
     @staticmethod
     def _remove_preview_folder(preview_dir):
@@ -536,7 +560,7 @@ class PreviewWorker(QThread):
             for stale in os.listdir(preview_dir):
                 if stale.endswith("_loc.csv"):
                     os.remove(os.path.join(preview_dir, stale))
-            self.log.emit("Running C++ localization...")
+            self.log.emit("Running C++ localisation...")
             self.progress.emit(25)
 
             # Run C++ binary in localize mode
@@ -559,7 +583,7 @@ class PreviewWorker(QThread):
             self.log.emit(f"$ {' '.join(cmd)}")
             popen_kw = dict(  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1, env=env,
+                text=True, errors="replace", bufsize=1, env=env,
             )
             if sys.platform == "win32":
                 popen_kw["creationflags"] = (
@@ -569,7 +593,12 @@ class PreviewWorker(QThread):
                 pfn = _make_preexec_fn()
                 if pfn:
                     popen_kw["preexec_fn"] = pfn
+            if self._cancel:                              # stopped while the frames were being read
+                self._remove_preview_folder(preview_dir)
+                self.finished.emit(False, "Cancelled by user.")
+                return
             proc = subprocess.Popen(cmd, **popen_kw)
+            self._proc = proc
             _attach_job_object(proc)
             error_lines = []
             for line in proc.stdout:
@@ -585,6 +614,10 @@ class PreviewWorker(QThread):
                     if _is_error_line(line):
                         error_lines.append(line)
             proc.wait()
+            if self._cancel:
+                self._remove_preview_folder(preview_dir)
+                self.finished.emit(False, "Cancelled by user.")
+                return
             self.progress.emit(80)
 
             if proc.returncode != 0:
@@ -734,7 +767,8 @@ def _dot_product_angle(v1, v2):
     ang = _angle_between(v1, v2)
     if ang == np.inf or ang == np.nan or math.isnan(ang):
         return 0
-    return 180 - ang
+    # the turning angle itself: 0 = the molecule goes straight on (persistent motion), 180 = it turns back
+    return ang
 
 
 # ---------------------------------------------------------------------------
@@ -884,12 +918,49 @@ def _read_metadata_from_tif(tif_path):
     try:
         with tifffile.TiffFile(tif_path) as tif:
             ij = tif.imagej_metadata or {}
-            # Frame interval (ImageJ tag, seconds)
+            # Frame interval (ImageJ tag): in the time unit named by 'tunit', seconds when no unit is named
             try:
                 if ij.get('finterval') is not None:
                     val = float(ij['finterval'])
+                    tunit = str(ij.get('tunit', 'sec')).strip().lower()
+                    to_s = {'s': 1.0, 'sec': 1.0, 'secs': 1.0, 'second': 1.0, 'seconds': 1.0,
+                            'ms': 1e-3, 'msec': 1e-3, 'millisecond': 1e-3, 'milliseconds': 1e-3,
+                            'us': 1e-6, 'µs': 1e-6, 'μs': 1e-6, 'usec': 1e-6, 'microsecond': 1e-6, 'microseconds': 1e-6,
+                            'min': 60.0, 'mins': 60.0, 'minute': 60.0, 'minutes': 60.0,
+                            'h': 3600.0, 'hr': 3600.0, 'hour': 3600.0, 'hours': 3600.0}.get(tunit, 1.0)
                     if val > 0:
-                        out['finterval_s'] = val
+                        out['finterval_s'] = val * to_s
+            except Exception:
+                pass
+            # Pixel size of an ImageJ file: the resolution tag holds pixels per unit, 'unit' names the unit
+            try:
+                unit = str(ij.get('unit', '')).strip().lower().replace('\\u00b5', 'µ')
+                to_um = {'micron': 1.0, 'microns': 1.0, 'um': 1.0, 'µm': 1.0, 'μm': 1.0,
+                         'nm': 1e-3, 'mm': 1e3, 'cm': 1e4}.get(unit)
+                xres = tif.pages[0].tags.get('XResolution')
+                if to_um is not None and xres is not None:
+                    num, den = xres.value
+                    if num > 0 and den > 0:
+                        out['pixel_size_um'] = (den / num) * to_um
+            except Exception:
+                pass
+            # OME-TIFF: PhysicalSizeX (micrometres unless a unit is given) and TimeIncrement (seconds unless a unit)
+            try:
+                ome = tif.ome_metadata if tif.is_ome else None
+                if ome:
+                    import re as _re
+                    mm = _re.search(r'PhysicalSizeX="([0-9.eE+-]+)"', ome)
+                    uu = _re.search(r'PhysicalSizeXUnit="([^"]+)"', ome)
+                    if mm and out['pixel_size_um'] is None:
+                        f_um = {'µm': 1.0, 'μm': 1.0, 'um': 1.0, 'nm': 1e-3, 'mm': 1e3}.get(uu.group(1) if uu else 'µm')
+                        if f_um is not None and float(mm.group(1)) > 0:
+                            out['pixel_size_um'] = float(mm.group(1)) * f_um
+                    tt = _re.search(r'TimeIncrement="([0-9.eE+-]+)"', ome)
+                    tu = _re.search(r'TimeIncrementUnit="([^"]+)"', ome)
+                    if tt and out['finterval_s'] is None:
+                        f_s = {'s': 1.0, 'ms': 1e-3, 'µs': 1e-6, 'μs': 1e-6, 'min': 60.0, 'h': 3600.0}.get(tu.group(1) if tu else 's')
+                        if f_s is not None and float(tt.group(1)) > 0:
+                            out['finterval_s'] = float(tt.group(1)) * f_s
             except Exception:
                 pass
             info_text = ij.get('Info', '')
@@ -920,7 +991,7 @@ def _read_metadata_from_tif(tif_path):
                     try:
                         v = float(s.split('=', 1)[1].strip())
                         if v > 0:
-                            out['pixel_size_um'] = v
+                            out['pixel_size_um'] = v      # (the microscope's own value wins over the resolution tag)
                             break
                     except Exception:
                         pass
@@ -952,22 +1023,66 @@ def _read_metadata_from_tif(tif_path):
 
 
 # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
+_MAX_FRAME_GAP = 150        # twice the largest time span of the multi-Delta scan
+
+
 def _trajs_from_traces_df(traces_df, state, min_length=3):
-    """Convert a per-state traces DataFrame into a list of (T, 3) arrays
-    [frame, x, y] expected by cauchy_fit.extract_ratios.
+    """Convert a per-state traces DataFrame into a list of (T, 3) arrays [frame, x, y], one row per FRAME from the
+    first to the last frame of the trajectory. A frame in which the molecule was not seen holds NaN in x and y, so
+    that row i + n is always n frames after row i: a displacement, a ratio or an angle that would need a missing
+    frame comes out as NaN and is left out by the functions that use these arrays.
 
     Uses the trajectory's reconstructed state field if present (defaults to 0).
-    Trajectories with length < min_length are dropped.
+    Trajectories with fewer than min_length observed points are dropped.
     """
     sub = traces_df[traces_df['state'] == state] if 'state' in traces_df.columns else traces_df
     out = []
     for _, group in sub.groupby('traj_idx'):
         g = group.sort_values('frame')
-        if len(g) < min_length:
+        vals = g[['frame', 'x', 'y']].to_numpy(dtype=np.float64)
+        vals = vals[np.isfinite(vals).all(axis=1)]              # (a row without a frame or a position is no point)
+        if len(vals) < min_length:
             continue
-        # cauchy_fit.extract_ratios expects (T, >=3) with cols (1,2) = x, y.
-        out.append(g[['frame', 'x', 'y']].to_numpy(dtype=np.float64))
+        fr_all = np.rint(vals[:, 0]).astype(np.int64)
+        fr_all, first = np.unique(fr_all, return_index=True)    # (a frame given twice: its first row)
+        xy_all = vals[first, 1:]
+        # A trajectory number that comes back more than _MAX_FRAME_GAP frames later is laid out as separate
+        # pieces: no statistic pairs positions that far apart (the largest time span of the scan is 75 frames),
+        # and one array over the whole stretch would cost memory by the number of frames, not of points.
+        cuts = np.where(np.diff(fr_all) > _MAX_FRAME_GAP)[0] + 1
+        for fr, xy in zip(np.split(fr_all, cuts), np.split(xy_all, cuts)):
+            if len(fr) < min_length:
+                continue
+            arr = np.full((int(fr[-1] - fr[0]) + 1, 3), np.nan)
+            arr[:, 0] = np.arange(fr[0], fr[-1] + 1)
+            arr[fr - fr[0], 1:] = xy
+            out.append(arr)
     return out
+
+
+def _span_ratios(trajs, Delta, min_abs_denom=1e-15):
+    """Delta-span displacement ratios of trajectories laid out on their true frames (_trajs_from_traces_df), with
+    all Delta offset chains, as cauchy_fit.extract_ratios. A ratio needs the three positions at t, t + Delta and
+    t + 2 Delta: it is left out when the molecule was not seen in one of these frames. Returned: (ratios, number
+    of such complete triples before the ratios with a zero denominator are dropped)."""
+    out = []
+    n_triples = 0
+    for tr in trajs:
+        for coord in (1, 2):
+            p = tr[:, coord]
+            if len(p) < 2 * Delta + 1:
+                continue
+            for off in range(Delta):
+                inc = np.diff(p[off::Delta])
+                if len(inc) < 2:
+                    continue
+                den = inc[:-1]
+                num = inc[1:]
+                complete = np.isfinite(den) & np.isfinite(num)
+                n_triples += int(complete.sum())
+                valid = complete & (np.abs(den) > min_abs_denom)
+                out.append(num[valid] / den[valid])
+    return (np.concatenate(out) if out else np.array([])), n_triples
 
 
 def _estimate_K_corrected_msd(trajs, sigma_loc_px, R, max_lag=10):
@@ -993,6 +1108,7 @@ def _estimate_K_corrected_msd(trajs, sigma_loc_px, R, max_lag=10):
                 if len(p) < tau + 1:
                     continue
                 d = p[tau:] - p[:-tau]
+                d = d[np.isfinite(d)]           # both frames observed
                 sds.extend(d * d)
         if sds:
             arr = np.asarray(sds, dtype=np.float64)
@@ -1009,11 +1125,14 @@ def _estimate_K_corrected_msd(trajs, sigma_loc_px, R, max_lag=10):
     def model(t, K, H):
         return np.array([2.0 * K * J_var(float(H), float(R), float(tt)) + 2.0 * s2 for tt in t])
 
-    p0 = [max(msd[0] / 2.0 - s2, 1e-3), 0.4]
+    # K has no upper limit in practice (it was 10: fast molecules, or coarse pixels, then got no fit at all, or
+    # a fit resting on the limit). The lower limit stays: a fit resting on it means "no diffusion above the noise".
+    K_MAX = 1e6
+    p0 = [min(max(msd[0] / 2.0 - s2, 1e-3), K_MAX / 10.0), 0.4]
     try:
         (K_est, H_est), _ = curve_fit(
             model, taus, msd, p0=p0, sigma=sem, absolute_sigma=True,
-            maxfev=20000, bounds=([1e-4, 0.01], [10.0, 0.99]),
+            maxfev=20000, bounds=([1e-4, 0.01], [K_MAX, 0.99]),
         )
         return float(K_est), float(H_est)
     except Exception:
@@ -1076,13 +1195,19 @@ def _run_multi_delta_scan(trajs, sigma_loc_rms_px, K, R, delta_max=None,
     # Pick Δ_max
     if delta_max is None:
         delta_max = 1
+        found = False
+        too_few = 0
         for d in range(1, delta_max_cap + 1):
-            if count_ratios(trajs, d) >= min_n_ratios:
+            if _span_ratios(trajs, d)[0].size >= min_n_ratios:
                 delta_max = d
+                found = True
+                too_few = 0
             else:
-                break
-        if delta_max < 1:
-            return None
+                too_few += 1
+                if too_few >= 3:              # three spans in a row without enough ratios: the end is reached
+                    break
+        if not found:
+            return None                       # not one time span holds enough complete ratios
     deltas = np.arange(1, int(delta_max) + 1)
     H_est = np.full(len(deltas), np.nan)
     rho_arr = np.full(len(deltas), np.nan)  # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
@@ -1093,7 +1218,7 @@ def _run_multi_delta_scan(trajs, sigma_loc_rms_px, K, R, delta_max=None,
     s_loc = float(sigma_loc_rms_px) if sigma_loc_rms_px is not None else 0.0
     traj_lengths = [len(tr) for tr in trajs]
     for i, d in enumerate(deltas):
-        ratios = extract_ratios(trajs, int(d))
+        ratios, n_triples = _span_ratios(trajs, int(d))
         n_ratios_arr[i] = ratios.size
         if ratios.size < min_n_ratios:
             continue
@@ -1113,6 +1238,12 @@ def _run_multi_delta_scan(trajs, sigma_loc_rms_px, K, R, delta_max=None,
         try:
             n_eff = n_eff_theory(H_hat, int(d), traj_lengths,
                                  R=float(R), K=float(K), sigma_loc=s_loc)
+            # The theory counts every triple of a trajectory without missing frames (traj_lengths = number of
+            # frames from the first to the last). With missing frames only a share of them exists: n_eff is
+            # scaled by that share (exactly 1 for trajectories without missing frames).
+            n_full = count_ratios(trajs, int(d))
+            if n_full > 0:
+                n_eff = float(n_eff) * min(1.0, n_triples / n_full)
             if np.isfinite(n_eff) and n_eff > 0:
                 n_eff_arr[i] = float(n_eff)
                 sigma_H_arr[i] = sigma_H_crlb(H_hat, int(d), float(R), float(K),
@@ -1132,6 +1263,60 @@ def _run_multi_delta_scan(trajs, sigma_loc_rms_px, K, R, delta_max=None,
     }
 
 
+
+
+def _attach_H_hover(canvas, ax, series, max_dist_px=40.0):
+    """Mouse over the multi-Delta curve: the estimated point nearest to the pointer gets a ring and a small box
+    with its H. series = list of (deltas, H, colour), one entry per curve; only estimated points are offered (the
+    line between two of them is a guide for the eye). The ring and the box go when the pointer leaves the plot,
+    so that a saved picture does not hold them."""
+    series = [(np.asarray(d, dtype=float), np.asarray(h, dtype=float), c) for d, h, c in series if len(d) > 0]
+    if not series:
+        return
+    ring, = ax.plot([], [], 'o', ms=11, mfc='none', mec='white', mew=1.6, zorder=10, visible=False)
+    note = ax.annotate('', xy=(0, 0), xytext=(12, 12), textcoords='offset points', fontsize=10, zorder=11,
+                       color='white', visible=False,
+                       bbox=dict(boxstyle='round,pad=0.35', fc='#202020', ec='white', lw=1.0, alpha=0.95))
+    state = {'shown': None}
+
+    def _hide():
+        if state['shown'] is not None:
+            state['shown'] = None
+            ring.set_visible(False); note.set_visible(False)
+            canvas.draw_idle()
+
+    def _on_move(event):
+        if event.inaxes is not ax or event.x is None or event.y is None:
+            _hide()
+            return
+        best = None
+        for k, (d, h, c) in enumerate(series):
+            pts = ax.transData.transform(np.column_stack([d, h]))
+            dist = np.hypot(pts[:, 0] - event.x, pts[:, 1] - event.y)
+            i = int(np.argmin(dist))
+            if best is None or dist[i] < best[0]:
+                best = (float(dist[i]), k, i)
+        if best is None or best[0] > max_dist_px:
+            _hide()
+            return
+        _, k, i = best
+        if state['shown'] == (k, i):
+            return
+        d, h, c = series[k]
+        state['shown'] = (k, i)
+        ring.set_data([d[i]], [h[i]]); ring.set_markeredgecolor(c); ring.set_visible(True)
+        note.xy = (d[i], h[i]); note.set_text(f'Ĥ = {h[i]:.3f}')
+        note.get_bbox_patch().set_edgecolor(c)
+        # keep the box inside the plot: to the left of the point in the right part, below it near the top
+        x_frac, y_frac = ax.transAxes.inverted().transform(ax.transData.transform((d[i], h[i])))
+        note.set_position((-12 if x_frac > 0.8 else 12, -12 if y_frac > 0.85 else 12))
+        note.set_ha('right' if x_frac > 0.8 else 'left'); note.set_va('top' if y_frac > 0.85 else 'bottom')
+        note.set_visible(True)
+        canvas.draw_idle()
+
+    canvas._h_hover_ids = (canvas.mpl_connect('motion_notify_event', _on_move),
+                           canvas.mpl_connect('axes_leave_event', lambda event: _hide()),
+                           canvas.mpl_connect('figure_leave_event', lambda event: _hide()))
 
 
 def _compute_sigma_loc_per_spot(loc_df):
@@ -1302,14 +1487,18 @@ def _preprocess_for_stats(data, pixelmicrons, framerate, cutoff_min=3, cutoff_ma
             dy_consec = dy[consecutive]
             jump_distances = np.sqrt(dx_consec ** 2 + dy_consec ** 2)
 
-            # Angles: only from pairs of consecutive steps (both must be df==1)
-            vecs_consec = np.vstack([dx_consec, dy_consec]).T
+            # Angles: between two steps that follow each other in time, both over exactly one frame (the three
+            # points are at frames t, t+1, t+2). A step over a missing frame gives no angle, and neither do
+            # the two steps on either side of it together.
             angles = []
             polar_angles = []
-            for vi in range(len(vecs_consec) - 1):
-                angles.append(_dot_product_angle(vecs_consec[vi], vecs_consec[vi + 1]))
-                cross = vecs_consec[vi][0] * vecs_consec[vi + 1][1] - vecs_consec[vi][1] * vecs_consec[vi + 1][0]
-                dot = vecs_consec[vi][0] * vecs_consec[vi + 1][0] + vecs_consec[vi][1] * vecs_consec[vi + 1][1]
+            for vi in range(len(dx) - 1):
+                if not (consecutive[vi] and consecutive[vi + 1]):
+                    continue
+                v_a = np.array([dx[vi], dy[vi]]); v_b = np.array([dx[vi + 1], dy[vi + 1]])
+                angles.append(_dot_product_angle(v_a, v_b))
+                cross = v_a[0] * v_b[1] - v_a[1] * v_b[0]
+                dot = v_a[0] * v_b[0] + v_a[1] * v_b[1]
                 ang = np.degrees(np.arctan2(cross, dot))
                 polar_angles.append(ang % 360)
 
@@ -1318,11 +1507,11 @@ def _preprocess_for_stats(data, pixelmicrons, framerate, cutoff_min=3, cutoff_ma
             copy_frames = copy_frames - copy_frames[0]
             tmp_msd = []
             sq_disp = (sub_traj.x.to_numpy() ** 2 + sub_traj.y.to_numpy() ** 2) / dim / 2
-            for frame_val, sd in zip(np.arange(0, copy_frames[-1], 1), sq_disp):
-                if frame_val in copy_frames:
-                    tmp_msd.append(sd)
-                else:
-                    tmp_msd.append(None)
+            # one entry per frame since the first one: the squared displacement at that frame, None where the
+            # molecule was not seen (the entry of a frame must not slide to an earlier time after a missing frame)
+            sd_at_frame = {int(f): sd for f, sd in zip(copy_frames, sq_disp)}
+            for frame_val in range(0, int(copy_frames[-1]) + 1):
+                tmp_msd.append(sd_at_frame.get(frame_val))
             msd_ragged_ens_trajs[state].append(tmp_msd)
 
             # Store data1 (per-trajectory summary)
@@ -1464,13 +1653,17 @@ def _preprocess_for_adv_stats(data, pixelmicrons, framerate, cutoff_min=3, cutof
             disp_1d['state'].extend([state] * len(dx_consec))
 
             # --- 1D Ratios (consecutive displacement ratios) ---
-            if len(dx_consec) > 1:
-                # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
+            if len(frame_diffs) > 1:
+                # a ratio = step over (t+1, t+2) divided by the step over (t, t+1): both steps over exactly one
+                # frame and next to each other in time (not merely neighbours once the other steps are dropped)
+                pair = consecutive[:-1] & consecutive[1:]
+                dx_all = xs[1:] - xs[:-1]
+                dy_all = ys[1:] - ys[:-1]
                 # Suppress divide-by-zero / invalid-value warnings for the rare zero-denominator
                 # cases — the np.isfinite filter below drops inf/nan rows.
                 with np.errstate(divide='ignore', invalid='ignore'):
-                    rx = dx_consec[1:] / dx_consec[:-1]
-                    ry = dy_consec[1:] / dy_consec[:-1]
+                    rx = dx_all[1:][pair] / dx_all[:-1][pair]
+                    ry = dy_all[1:][pair] / dy_all[:-1][pair]
                 ratios = np.concatenate([rx, ry])
                 valid = np.isfinite(ratios)
                 ratios_1d['ratio'].extend(ratios[valid].tolist())
@@ -1688,6 +1881,7 @@ class AdvStatsWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic
                 multi_delta_per_state = {}
                 K_est_per_state = {}
                 noise_floor_per_state = {}  # (msd1, 2σ², s/n)
+                scan_skip_reason = {}
                 sigma_loc_rms_px = self._sigma_loc_rms_per_dataset[idx] if idx < len(self._sigma_loc_rms_per_dataset) else None
                 if sigma_loc_rms_px is not None and np.isfinite(sigma_loc_rms_px):
                     self.progress.emit(pct + 5, f"Multi-Δ scan {name}...")
@@ -1701,10 +1895,15 @@ class AdvStatsWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic
                             for c in (1, 2):
                                 p = tr[:, c]
                                 if len(p) >= 2:
-                                    sds.append(((p[1:] - p[:-1]) ** 2))
+                                    d1 = p[1:] - p[:-1]
+                                    sds.append(d1[np.isfinite(d1)] ** 2)      # steps over exactly one frame
                         if not sds:
                             continue
-                        msd1 = float(np.concatenate(sds).mean())
+                        steps1 = np.concatenate(sds)
+                        if steps1.size == 0:
+                            scan_skip_reason[st] = 'no two positions in frames that follow each other'
+                            continue
+                        msd1 = float(steps1.mean())
                         noise_floor = 2.0 * float(sigma_loc_rms_px) ** 2
                         snr = msd1 / noise_floor if noise_floor > 0 else np.inf
                         noise_floor_per_state[st] = (msd1, noise_floor, snr)
@@ -1715,17 +1914,21 @@ class AdvStatsWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic
                             trajs, sigma_loc_rms_px, self._R, max_lag=10,
                         )
                         if K_est is None or not np.isfinite(K_est) or K_est <= 0:
+                            scan_skip_reason[st] = 'the fit of K failed'
                             continue
                         # Reject K_est pinned to the curve_fit lower bound (no diffusion signal).
                         if K_est <= 1.01e-4:
+                            scan_skip_reason[st] = 'no diffusion above the noise (K at its lower limit)'
                             continue
                         K_est_per_state[st] = float(K_est)
                         scan = _run_multi_delta_scan(
                             trajs, sigma_loc_rms_px, K_est, self._R,
                             delta_max=None, delta_max_cap=75, min_n_ratios=30,
                         )
-                        if scan is not None:
+                        if scan is not None and np.any(np.isfinite(scan['H_est'])):
                             multi_delta_per_state[st] = scan
+                        else:
+                            scan_skip_reason[st] = 'fewer than 30 complete ratios at every time span'
 
                 all_results.append({
                     'name': name,
@@ -1739,6 +1942,7 @@ class AdvStatsWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthropic
                     'multi_delta_per_state': multi_delta_per_state,  # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
                     'K_est_per_state': K_est_per_state,
                     'noise_floor_per_state': noise_floor_per_state,  # state -> (msd1, 2σ², snr)
+                    'scan_skip_reason': scan_skip_reason,            # state -> why it has no multi-Δ scan
                     'sigma_loc_rms_px': sigma_loc_rms_px,
                     'R_used': self._R,
                 })
@@ -1887,9 +2091,10 @@ class HKGatingCanvas(QGraphicsView):  # Modified by Claude (claude-opus-4-6, Ant
         x_label.setBrush(pen_text)
         x_label.setPos(self._MARGIN_LEFT + self._PLOT_W / 2 - 100, self._MARGIN_TOP + self._PLOT_H + 45)
 
-        y_label = self._scene.addSimpleText("K", scene_font)
+        y_label = self._scene.addSimpleText("K (px²/frame^2H)", scene_font)
         y_label.setBrush(pen_text)
-        y_label.setPos(8, self._MARGIN_TOP + self._PLOT_H / 2 - 12)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
+        y_label.setRotation(-90)                          # along the axis: the unit does not fit across the margin
+        y_label.setPos(2, self._MARGIN_TOP + self._PLOT_H / 2 + y_label.boundingRect().width() / 2)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
 
         self._dot_coords = []  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
         for i in range(len(self._H)):
@@ -2214,6 +2419,10 @@ class HKGatingCanvas(QGraphicsView):  # Modified by Claude (claude-opus-4-6, Ant
         for pts in boundaries_data:
             boundary = [QPointF(self._h_to_x(h), self._logk_to_y(logk)) for h, logk in pts]
             if len(boundary) >= 2:
+                # The ends were on the edge of the plot of the data the boundary was drawn on. The K axis follows
+                # the data, so here they can lie inside the plot: they are carried on to the edge again, as when
+                # the boundary is drawn. Without it the line cuts nothing and all trajectories fall in one region.
+                self._extend_boundary_to_edges(boundary)
                 self._boundaries.append(boundary)
         self._draw_plot()
         if self._boundaries:
@@ -2711,7 +2920,9 @@ class ROICanvas(QGraphicsView):
             return
 
         shape_idx = self._hit_test_shape(pos)
-        if shape_idx >= 0:
+        # The body of a shape is moved only in Select mode. In a drawing mode a drag that starts inside a shape
+        # draws a new shape there (it used to move the existing one, which changed a region without a word).
+        if shape_idx >= 0 and self._draw_mode == self.MODE_SELECT:
             self._selected_shape_idx = shape_idx
             self._dragging_shape = True
             self._drag_start = pos
@@ -3049,6 +3260,35 @@ class ROICanvas(QGraphicsView):
         p2 = _intersect_edge(end.x(), end.y(), dx, dy)
         return p1, p2
 
+    def _line_across_plot(self, a, b):
+        """The straight line through the scene points a and b, cut to the plot: its two points on the plot edge, or
+        None when the line does not cross the plot. For a line that was saved with other data (or read from an
+        ImageJ file): its saved ends need not lie on the edge of the plot shown now."""
+        pl, pr = self._MARGIN_LEFT, self._MARGIN_LEFT + self._PLOT_W
+        pt, pb = self._MARGIN_TOP, self._MARGIN_TOP + self._PLOT_H
+        dx, dy = b.x() - a.x(), b.y() - a.y()
+        if abs(dx) < 1e-9 and abs(dy) < 1e-9:
+            return None
+        hits = []
+        if abs(dx) > 1e-9:
+            for ex in (pl, pr):
+                t = (ex - a.x()) / dx
+                yy = a.y() + t * dy
+                if pt - 1e-6 <= yy <= pb + 1e-6:
+                    hits.append((t, QPointF(ex, min(max(yy, pt), pb))))
+        if abs(dy) > 1e-9:
+            for ey in (pt, pb):
+                t = (ey - a.y()) / dy
+                xx = a.x() + t * dx
+                if pl - 1e-6 <= xx <= pr + 1e-6:
+                    hits.append((t, QPointF(min(max(xx, pl), pr), ey)))
+        if len(hits) < 2:
+            return None
+        hits.sort(key=lambda h: h[0])
+        if hits[-1][0] - hits[0][0] < 1e-9:
+            return None                                   # the line only touches a corner
+        return hits[0][1], hits[-1][1]
+
     def _draw_preview(self, start, end):
         if self._current_preview and self._current_preview.scene():
             self._scene.removeItem(self._current_preview)
@@ -3284,8 +3524,12 @@ class ROICanvas(QGraphicsView):
             if sd['type'] == 'line':
                 p1 = QPointF(self._x_to_sx(sd['p1'][0]), self._y_to_sy(sd['p1'][1]))
                 p2 = QPointF(self._x_to_sx(sd['p2'][0]), self._y_to_sy(sd['p2'][1]))
+                across = self._line_across_plot(p1, p2)   # from edge to edge of the plot shown now
+                if across is not None:
+                    p1, p2 = across
                 shape = {'type': 'line', 'p1': p1, 'p2': p2, 'path_item': None,
-                         'p1_data': sd['p1'], 'p2_data': sd['p2']}
+                         'p1_data': [self._sx_to_x(p1.x()), self._sy_to_y(p1.y())],
+                         'p2_data': [self._sx_to_x(p2.x()), self._sy_to_y(p2.y())]}
             elif sd['type'] == 'ellipse':
                 cx = self._x_to_sx(sd['cx'])
                 cy = self._y_to_sy(sd['cy'])
@@ -3314,6 +3558,24 @@ class ROICanvas(QGraphicsView):
 
 
 # ---------------------------------------------------------------------------
+def _open_folder(path: str):
+    """Open a folder in the file manager of the system (Explorer under Windows and under WSL, Finder, ...)."""
+    import subprocess, platform
+    path = os.path.abspath(path)
+    try:
+        if platform.system() == 'Windows':
+            os.startfile(path)
+        elif platform.system() == 'Darwin':
+            subprocess.Popen(['open', path])
+        elif 'microsoft' in os.uname().release.lower():
+            win = subprocess.check_output(['wslpath', '-w', path], text=True).strip()
+            subprocess.Popen(['explorer.exe', win])
+        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+            subprocess.Popen(['xdg-open', path])
+    except Exception:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+
 def _open_url(url: str):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-22
     """Open a URL in the default browser, with WSL2 and native Windows support."""
     import subprocess, webbrowser, platform
@@ -3440,21 +3702,21 @@ class GeminiChatWorker(QThread):  # Modified by Claude (claude-opus-4-6, Anthrop
     _SYSTEM_PROMPT = (
         "You are the FreeTrace AI Assistant, embedded in the FreeTrace GUI — "  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
         "a single-molecule tracking software that uses fractional Brownian motion (fBm) inference. "
-        "FreeTrace performs: (1) particle localization via Gaussian fitting, "
+        "FreeTrace performs: (1) molecule localisation via Gaussian fitting, "
         "(2) trajectory linking via graph-based optimization with a Cauchy-distribution cost function — "
         "for fBm, the ratio of consecutive displacement increments follows a Cauchy distribution "
         "parametrized by the Hurst exponent H, which FreeTrace uses to score trajectory links, "
         "(3) anomalous diffusion classification via a neural network that estimates H.\n\n"  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-23
         "Key parameters users can set in the GUI:\n"
         "- PSF width: standard deviation (sigma) of a spot in pixels (default 1.0); "
-        "the sub-image for localization is set from it\n"
+        "the sub-image for localisation is set from it\n"
         "- Detection threshold: how far above the noise of the image a spot must be to be kept (default 1.0); "
         "lower values detect more spots, less sure ones included\n"
         "- Min trajectory length: minimum number of points to keep a trajectory (default 3)\n"
         "- Graph depth: search depth for trajectory linking (default 3)\n"
         "- Jump threshold: maximum allowed jump distance between frames, in pixels "
         "(default 0 = inferred automatically)\n"
-        "- FBM mode: enable/disable fBm classification\n\n"
+        "- fBm mode: enable/disable fBm classification\n\n"
         "Answer questions about FreeTrace clearly and concisely. "
         "You can also answer general science questions — microscopy, biophysics, "
         "diffusion, image processing, statistics, and related topics. "
@@ -3653,9 +3915,11 @@ class FreeTraceGUI(QMainWindow):
             self.setWindowIcon(QIcon(_icon_path))
         # Scale initial size to ~70% of screen, with a reasonable minimum # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16
         screen = QApplication.primaryScreen().availableGeometry()
-        init_w = min(int(screen.width() * 0.7), _BASE_W)
-        init_h = min(int(screen.height() * 0.7), _BASE_H)
-        self.setMinimumSize(640, 480)
+        # 70 % of the screen, but not under 1100 x 700 (at 70 % of a 1366 x 768 laptop the window was 956 x 509
+        # and the left panel did not fit), and never larger than the screen itself
+        init_w = min(max(int(screen.width() * 0.7), 1100), screen.width(), _BASE_W)
+        init_h = min(max(int(screen.height() * 0.7), 700), screen.height(), _BASE_H)
+        self.setMinimumSize(min(900, screen.width()), min(600, screen.height()))
         self.resize(init_w, init_h) # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16
         self._worker = None
         self._preview_worker = None
@@ -3774,7 +4038,7 @@ class FreeTraceGUI(QMainWindow):
         return max(0.6, min(2.5, s)) # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16
 
     def _f(self, base_px: int) -> int:
-        return max(8, round(base_px * self._scale()))
+        return max(12, round(base_px * self._scale()))        # never under 12 pixels (9 on a laptop before)
 
     # ------------------------------------------------------------------
     # UI construction
@@ -3792,6 +4056,7 @@ class FreeTraceGUI(QMainWindow):
         self._main_tabs.setObjectName("mainTabs") # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16
         self._main_tabs.addTab(self._build_freetrace_tab(), "FreeTrace")
         self._main_tabs.addTab(self._build_analysis_tab(), "Analysis") # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-16
+        self._set_tooltips()
         self._main_tabs.currentChanged.connect(self._on_main_tab_changed)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
 
     def _on_main_tab_changed(self, index):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
@@ -3799,6 +4064,94 @@ class FreeTraceGUI(QMainWindow):
         if self._main_tabs.tabText(index) == "Analysis":
             if self._analysis_tabs.tabText(self._analysis_tabs.currentIndex()) == "Help":
                 QTimer.singleShot(0, self._rescale_help_image)
+
+    def _set_tooltips(self):
+        """A tooltip, in plain words, on the controls that had none (and on a few whose tooltip spoke of the
+        inner workings). Controls that a version of the GUI does not have are skipped."""
+        tips = {
+            # FreeTrace tab
+            '_mode_file': "One video file (TIFF or ND2).",
+            '_mode_batch': "Every video of a folder, one after the other, with the same parameters.",
+            '_input_path': "The video file to analyse (the folder, in batch mode).",
+            '_btn_input': "Choose the video file (or the folder, in batch mode).",
+            '_preview_btn': "Localises the molecules in 50 frames from the middle of the video, with the PSF width and the\n"
+                            "threshold set above, and shows them as crosses (red: bright spot, cyan: dark spot).\n"
+                            "Use it to choose the threshold before a full run. Nothing is written to the output folder.",
+            '_run_btn': "Runs the localisation and the tracking on the whole video (on every video of the folder in\n"
+                        "batch mode) and writes the result files to the output folder.",
+            '_stop_btn': "Stops the run or the Preview that is in progress.",
+            # Class tab
+            '_analysis_load_btn': "Load a result: <name>_diffusion.csv with its <name>_traces.csv (several can be chosen).\n"
+                                  "Each trajectory becomes one point of the H-K plot. Needs a run with fBm mode.",
+            '_analysis_clear_btn': "Removes the boundaries drawn on the H-K plot.\n"
+                                   "To draw one: click and drag across the plot. A right-click removes the last one.",
+            '_analysis_load_boundary_btn': "Loads boundaries saved by an earlier export (classification_boundaries.json).",
+            '_analysis_export_btn': "Writes, for each video and each region, the trajectories and their H and K to CSV files,\n"
+                                    "and the boundaries to classification_boundaries.json.",
+            # ROI tab
+            '_roi_load_btn': "Load a result: <name>_traces.csv (with <name>_diffusion.csv if there is one).\n"
+                             "The trajectories are drawn at their place in the field of view.",
+            '_roi_mode_combo': "What a click and drag on the picture draws: a rectangle, an ellipse or a dividing line.\n"
+                               "'Select' moves, resizes or rotates a shape. A right-click removes the last shape.",
+            '_roi_classify_combo': "How a trajectory is assigned to a region.\n"
+                                   "Mean Position: by the mean of its positions.\n"
+                                   "Strict Containment: only when all its positions lie in the same region; the others are left out.",
+            '_roi_clear_btn': "Removes all shapes from the picture.",
+            '_roi_load_boundary_btn': "Loads shapes saved by an earlier export (roi_boundaries.json) or drawn in ImageJ\n"
+                                      "(.roi or .zip; rectangle, oval and straight line are read).",
+            '_roi_export_btn': "Writes, for each region, the trajectories (and their H and K) to CSV files,\n"
+                               "and the shapes to roi_boundaries.json.",
+            # Basic Stats tab
+            '_stats_load_btn': "Load one or several results (<name>_traces.csv; <name>_diffusion.csv is used if present).\n"
+                               "The analysis starts by itself after loading.",
+            '_stats_pixelsize': "Size of one pixel in micrometres. With 1.0 all lengths are in pixels.",
+            '_stats_framerate': "Time between two frames in seconds. With 1.0 all times are in frames.",
+            '_stats_cutoff': "Trajectories with fewer points than this are left out of the statistics.",
+            '_stats_common_norm': "With several datasets loaded. Not ticked: the bars of each dataset add up to 100 %.\n"
+                                  "Ticked: all bars are in percent of the largest dataset, so their heights compare\n"
+                                  "numbers of trajectories between datasets.",
+            '_stats_legend_cb': "Shows or hides the legend of the plots.",
+            '_stats_run_btn': "Computes the statistics again, e.g. after a change of pixel size, frame interval or\n"
+                              "minimum trajectory length.",
+            '_stats_save_btn': "Saves every plot as a PNG picture into a folder you choose.",
+            # Advanced Stats tab
+            '_adv_stats_load_btn': "Load one or several results (<name>_traces.csv; the <name>_loc.csv beside it gives the\n"
+                                   "localisation precision). Several files are analysed together as one dataset.",
+            '_adv_stats_pixelsize': "Size of one pixel in micrometres (used by the 1D displacement plot only).",
+            '_adv_stats_framerate': "Time between two frames in seconds. It is read with the metadata to compute R;\n"
+                                    "the plots of this tab are in frames.",
+            '_adv_stats_cutoff': "Trajectories with fewer points than this are left out.",
+            '_adv_stats_legend_cb': "Shows or hides the legend of the plots.",
+            '_adv_stats_run_btn': "Computes the analysis again, e.g. after a change of σ_loc, R or minimum trajectory length.",
+            '_adv_stats_save_btn': "Saves every plot as a PNG picture into a folder you choose.",
+            # Viz tab
+            '_viz_load_btn': "Load a result (<name>_traces.csv with its <name>_diffusion.csv). Needs a run with fBm mode.",
+            '_viz_clear_btn': "Removes the picture and the loaded data.",
+            '_viz_color_combo': "The value that gives each trajectory its colour: H, or the logarithm (base 10) of K.",
+            '_viz_cmap_combo': "The colour scale.",
+            '_viz_min_spin': "Value shown with the first colour of the scale (lower values get the same colour).",
+            '_viz_max_spin': "Value shown with the last colour of the scale (higher values get the same colour).",
+            '_viz_range_slider': "Drag the two ends to set the range of values that the colours cover.",
+            '_viz_minlen_spin': "Trajectories with fewer points than this are not drawn.",
+            '_viz_save_btn': "Saves the picture as a PNG file.",
+        }
+        rewritten = {
+            '_fbm_mode': "Tracks with the fractional Brownian motion model and estimates, for each trajectory, the Hurst\n"
+                         "exponent H and the diffusion coefficient K with a neural network (file <name>_diffusion.csv).\n"
+                         "Without it no H and K are written: the Class tab, the Viz tab and the H / K plots have nothing to show.",
+            '_graph_depth': "How many frames ahead the tracking looks when it links the positions of a molecule (1 to 5).\n"
+                            "A larger value bridges more frames in which the molecule was not seen, and takes longer.",
+            '_adv_stats_save_data_btn': "Saves the numbers of the multi-Δ scan (Ĥ, its precision and the number of ratios at each\n"
+                                        "time span) as CSV files, one per dataset and state.",
+        }
+        for name, text in tips.items():
+            widget = getattr(self, name, None)
+            if widget is not None and not widget.toolTip():
+                widget.setToolTip(text)
+        for name, text in rewritten.items():
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setToolTip(text)
 
     def _build_freetrace_tab(self):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-20 17:00
         tab = QWidget()
@@ -3809,7 +4162,20 @@ class FreeTraceGUI(QMainWindow):
         splitter.setHandleWidth(6)
         tab_layout.addWidget(splitter)
 
-        splitter.addWidget(self._build_left_panel())
+        left_panel = self._build_left_panel()
+        # When the window is too low for the panel, its boxes keep their height and the panel scrolls (they used
+        # to be squashed until their values could not be read).
+        for box in left_panel.findChildren(QLineEdit) + left_panel.findChildren(QSpinBox) \
+                + left_panel.findChildren(QDoubleSpinBox):
+            box.setMinimumHeight(28)
+        left_scroll = QScrollArea()
+        left_scroll.setWidget(left_panel)
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.setStyleSheet("QScrollArea { border: none; }")
+        left_scroll.setMaximumWidth(left_panel.maximumWidth() + 16)
+        left_scroll.setMinimumWidth(310)              # the labels and their boxes side by side need this much
+        splitter.addWidget(left_scroll)
         splitter.addWidget(self._build_right_panel())
         splitter.addWidget(self._build_chat_tab())
         splitter.setSizes([330, 550, 350])
@@ -3844,7 +4210,7 @@ class FreeTraceGUI(QMainWindow):
                 "to be kept. The noise is measured from the image itself, in blocks. "
                 "Default is 1.0: a spot is kept when its fitted height is about 6 times its "
                 "uncertainty (for a PSF width of 1.0, a peak of 4 to 5 times the noise of one pixel; "
-                "for 2.0, about 2 times). Lower values (e.g. 0.6) detect dimmer particles but let "
+                "for 2.0, about 2 times). Lower values (e.g. 0.6) detect dimmer molecules but let "
                 "noise in: around 0.5, one to a few false detections per 512 x 512 frame. "
                 "Higher values (e.g. 2.0, about 9 times) keep only the surer spots. "
                 "Values used with versions before 1.6.4 do not mean the same and have to be set "
@@ -3858,8 +4224,8 @@ class FreeTraceGUI(QMainWindow):
             "question": "What is the minimum trajectory length?",
             "answer": (
                 "Minimum trajectory length (cutoff) sets the minimum number of frames "
-                "a particle must be tracked to be kept as a valid trajectory. Default is 3. "
-                "Increase this for cleaner results; decrease it if particles are short-lived."
+                "a molecule must be tracked to be kept as a valid trajectory. Default is 3. "
+                "Increase this for cleaner results; decrease it if molecules are short-lived."
             ),
         },
         {
@@ -3869,7 +4235,7 @@ class FreeTraceGUI(QMainWindow):
             "question": "What does graph depth control?",
             "answer": (
                 "Graph depth controls how many frames ahead the tracking algorithm "
-                "searches when linking particle positions into trajectories. Default is 3 "
+                "searches when linking molecule positions into trajectories. Default is 3 "
                 "(maximum 5). Higher values can recover trajectories through brief "
                 "disappearances (blinking) but the computation cost grows factorially "
                 "with graph depth in the worst case."
@@ -3882,10 +4248,10 @@ class FreeTraceGUI(QMainWindow):
             "question": "What is the jump threshold?",
             "answer": (
                 "Jump threshold sets the maximum allowed displacement (in pixels) "
-                "between consecutive frames for a particle to be linked into a trajectory. "
+                "between consecutive frames for a molecule to be linked into a trajectory. "
                 "Default is 0 (auto), which lets FreeTrace infer the value automatically "
                 "using a Gaussian Mixture Model (minimum 5 pixels). Set a fixed value for "
-                "fast-moving particles; lower it to avoid linking distinct particles that "
+                "fast-moving molecules; lower it to avoid linking distinct molecules that "
                 "happen to be close."
             ),
         },
@@ -3894,13 +4260,13 @@ class FreeTraceGUI(QMainWindow):
                          "classification", "diffusion type", "subdiffusion", "superdiffusion",
                          "confined", "directed", "normal diffusion", "exponent",
                          "motion type", "diffusion mode"],
-            "question": "What is FBM mode?",
+            "question": "What is fBm mode?",
             "answer": (
-                "FBM (fractional Brownian motion) mode enables trajectory reconstruction "
+                "fBm (fractional Brownian motion) mode enables trajectory reconstruction "
                 "that accounts for anomalous diffusion. When active, a neural network "
                 "estimates the Hurst exponent H for each trajectory: H = 0.5 means normal "
                 "diffusion, H < 0.5 indicates subdiffusion (anti-persistent motion), and "
-                "H > 0.5 indicates superdiffusion (persistent motion). Without FBM mode, "
+                "H > 0.5 indicates superdiffusion (persistent motion). Without fBm mode, "
                 "trajectories are reconstructed assuming classical Brownian motion."
             ),
         },
@@ -3909,17 +4275,18 @@ class FreeTraceGUI(QMainWindow):
                          "speed up", "faster", "slow", "performance"],
             "question": "How does neural network inference work?",
             "answer": (
-                "FreeTrace C++ uses ONNX Runtime for neural network inference when FBM "
+                "FreeTrace C++ uses ONNX Runtime for neural network inference when fBm "
                 "mode is enabled. The pre-converted ONNX models estimate the Hurst exponent "
                 "H and generalised diffusion coefficient K for each trajectory. No TensorFlow "
-                "or GPU is required — inference runs on CPU via ONNX Runtime."
+                "is required — inference runs through ONNX Runtime, on the graphics card when one can "
+                "be used and on the CPU otherwise."
             ),
         },
         {
             "keywords": ["localization", "gaussian", "spot detection", "fitting",
-                         "find particles", "detect spots", "detect particles",
+                         "find particles", "detect spots", "detect particles", "find molecules", "detect molecules", "localisation",
                          "position", "sub-pixel", "precision"],
-            "question": "How does localization work?",
+            "question": "How does localisation work?",
             "answer": (
                 "FreeTrace slides a small window, whose size is set from the PSF width, over each "
                 "frame. At each pixel it computes the height of the Gaussian PSF that best matches "
@@ -3938,7 +4305,7 @@ class FreeTraceGUI(QMainWindow):
             "answer": (
                 "A video that holds negative values is taken as an interferometric video: its "
                 "spots can be brighter or darker than the background. Nothing has to be set. "
-                "The localization then runs twice, on the frames as they are (bright spots) and "
+                "The localisation then runs twice, on the frames as they are (bright spots) and "
                 "on the frames with their sign flipped (dark spots), so it takes about twice the "
                 "time. A spot that is seen only because of something of the other sign beside it "
                 "is taken out afterwards, and the log says how many were. In the _loc.csv file a "
@@ -3950,15 +4317,15 @@ class FreeTraceGUI(QMainWindow):
         },
         {
             "keywords": ["tracking", "linking", "trajectory", "graph",
-                         "connect", "assignment", "matching", "link particles",
+                         "connect", "assignment", "matching", "link particles", "link molecules",
                          "connect spots", "build trajectories"],
             "question": "How does trajectory linking work?",
             "answer": (
                 "FreeTrace uses a graph-based algorithm to link localized positions across "
                 "frames into trajectories. It builds a directed graph where edges connect "
-                "candidate particle positions within the jump threshold, then enumerates "
+                "candidate molecule positions within the jump threshold, then enumerates "
                 "paths and selects the lowest-cost trajectory using a Cauchy-distribution-based "
-                "cost function. This handles appearing/disappearing particles and temporary gaps."
+                "cost function. This handles appearing/disappearing molecules and temporary gaps."
             ),
         },
         {
@@ -3968,33 +4335,79 @@ class FreeTraceGUI(QMainWindow):
             "question": "What input formats are supported?",
             "answer": (
                 "FreeTrace accepts TIFF image stacks (.tiff, .tif) and Nikon ND2 files (.nd2). "
-                "Each frame in the stack is processed sequentially for localization and tracking."
+                "Each frame in the stack is processed sequentially for localisation and tracking."
             ),
         },
         {
             "keywords": ["output", "results", "csv", "export", "save results",
                          "output files", "what output", "data format",
-                         "download results", "where are results"],
+                         "download results", "where are results", "results", "results saved", "where are my results", "output folder", "saved"],
             "question": "What are the output files?",
             "answer": (
-                "FreeTrace outputs CSV files containing trajectory data: particle positions "
-                "(x, y) per frame, trajectory IDs, and — if FBM mode is enabled — the "
-                "estimated Hurst exponent H and generalised diffusion coefficient K for "
-                "each trajectory."
+                "FreeTrace writes three CSV files per video. <name>_loc.csv: one row per "
+                "localized spot (position, fitted shape, height and noise). <name>_traces.csv: "
+                "the trajectories (traj_idx, frame, x, y, z; for an interferometric video also "
+                "a last column 'intensity', negative for a dark spot). <name>_diffusion.csv, "
+                "if fBm mode is enabled: the estimated Hurst exponent H and generalised "
+                "diffusion coefficient K of each trajectory. Pictures of the trajectories, of "
+                "the localisation density and of the H-K distribution are written beside them. "
+                "With the output folder left empty, everything goes to a folder 'outputs' next "
+                "to the input video."
+            ),
+        },
+        {
+            "keywords": ["_loc.csv", "loc.csv", "loc file", "localization file", "columns",
+                         "column", "amp", "bg_fit", "noise_sd", "xvar", "yvar", "rho",
+                         "integrated_flux", "bg_median", "bg_var", "window_size"],
+            "question": "What do the columns of the _loc.csv file mean?",
+            "answer": (
+                "frame: frame number, counted from 1. x, y: centre of the spot in pixels "
+                "(sub-pixel). z: 0. xvar, yvar, rho: variances (pixels²) and correlation of the "
+                "fitted Gaussian. amp: height of the fitted Gaussian above its background, in "
+                "camera units; negative for a dark spot of an interferometric video. bg_fit: "
+                "background under the spot from the fit. intensity: amp + bg_fit, the value at "
+                "the top of the spot. noise_sd: standard deviation of the noise of one pixel, "
+                "from the fit. window_size: side of the fitted window in pixels. bg_median, "
+                "bg_var: median and variance of a ring around the spot. integrated_flux: sum of "
+                "the window minus its number of pixels times bg_median."
+            ),
+        },
+        {
+            "keywords": ["sigma_loc", "σ_loc", "localisation precision", "localization precision",
+                         "localisation noise", "localization noise", "crlb", "cramer", "precision of the position"],
+            "question": "What is σ_loc and how is it computed?",
+            "answer": (
+                "σ_loc is the localisation precision in pixels: how far the measured centre of "
+                "a spot scatters around its true position because of the noise of the image. "
+                "The Advanced Stats tab computes it per spot as the Cramér–Rao bound of the "
+                "position of the fitted Gaussian, from the columns amp (height), noise_sd "
+                "(noise) and the fitted widths of the _loc.csv; for a round spot it is about "
+                "0.8 × noise / height. The box holds the root mean square over all spots. It "
+                "needs a _loc.csv of FreeTrace 1.6.4.0 or later; otherwise type it by hand."
+            ),
+        },
+        {
+            "keywords": ["trust band", "trust", "brown", "tan", "overlay", "untrustworthy"],
+            "question": "What is the brown / tan trust band on the Ĥ(Δ) curve?",
+            "answer": (
+                "It marks the time spans Δ at which the estimate Ĥ(Δ) should not be trusted, "
+                "because its statistical precision is too low or because it depends too much "
+                "on the value of σ_loc. No overlay: the estimate passes the strict level "
+                "(0.01). Tan: it passes only the loose level (0.05). Dark brown: it fails both."
             ),
         },
         {  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-21
             "keywords": ["pixel size", "pixel_size", "frame rate", "framerate",
                          "micron", "micrometer", "physical units", "conversion",
-                         "camera", "um/pixel", "seconds per frame"],
-            "question": "What are the pixel size and frame rate settings?",
+                         "camera", "um/pixel", "seconds per frame", "frame interval"],
+            "question": "What are the pixel size and frame interval settings?",
             "answer": (
-                "Pixel size (μm/pixel) and frame rate (s/frame) are set in the Basic and "
+                "Pixel size (μm/pixel) and frame interval (seconds per frame) are set in the Basic and "
                 "Advanced Stats tabs to convert raw pixel and frame data into physical units "
-                "(μm and seconds). Default is 1.0 for both. FreeTrace performs all localization "
+                "(μm and seconds). Default is 1.0 for both. FreeTrace performs all localisation "
                 "and tracking in pixel coordinates — unit conversion is applied only during "
                 "statistical analysis. These values are camera-dependent: verify your pixel "
-                "size and frame rate before analysing data."
+                "size and frame interval before analysing data."
             ),
         },
         {
@@ -4017,7 +4430,7 @@ class FreeTraceGUI(QMainWindow):
                          "before running", "check parameters", "sample frames"],
             "question": "What does the Preview button do?",
             "answer": (
-                "Preview runs localization on 50 frames from the middle of your video. "
+                "Preview runs localisation on 50 frames from the middle of your video. "
                 "It marks each detected spot with a red cross on the frames "
                 "(the centre of the cross is left open, so that the spot stays visible), so you "
                 "can verify that your PSF width and threshold settings are appropriate "
@@ -4044,7 +4457,7 @@ class FreeTraceGUI(QMainWindow):
             ),
         },
         {
-            "keywords": ["diffusion coefficient", "K value", "generalised diffusion",
+            "keywords": ["diffusion coefficient", "K value", "k", "generalised diffusion",
                          "generalized diffusion", "magnitude", "how fast",
                          "diffusion constant", "diffusivity"],
             "question": "What is the diffusion coefficient K?",
@@ -4054,12 +4467,12 @@ class FreeTraceGUI(QMainWindow):
                 "faster diffusion. K is reported in pixel²/frame^(2H) for fractional Brownian "
                 "motion. For classical Brownian motion (H = 0.5), K reduces to D, the standard "
                 "diffusion coefficient, in pixel²/frame. The estimated K is not converted to "
-                "μm²/s during the analysis. K estimation is only available when FBM mode "
+                "μm²/s during the analysis. K estimation is only available when fBm mode "
                 "is enabled."
             ),
         },
         {
-            "keywords": ["hurst exponent", "hurst", "H value", "H exponent",
+            "keywords": ["hurst exponent", "hurst", "H value", "H exponent", "h",
                          "anomalous exponent", "alpha", "diffusion type",
                          "subdiffusion", "superdiffusion", "brownian",
                          "confined", "directed", "anti-persistent", "persistent"],
@@ -4068,7 +4481,7 @@ class FreeTraceGUI(QMainWindow):
                 "The Hurst exponent H characterises the type of diffusion for each trajectory. "
                 "H = 0.5 indicates normal (Brownian) diffusion, H < 0.5 indicates subdiffusion "
                 "(confined or anti-persistent motion), and H > 0.5 indicates superdiffusion "
-                "(persistent motion). When FBM mode is enabled, the estimated H "
+                "(persistent motion). When fBm mode is enabled, the estimated H "
                 "for each trajectory is written to _diffusion.csv. Alternatively, you can "
                 "estimate the ensemble H for a homogeneous population using the Cauchy "
                 "fitting method in the Advanced Stats tab."
@@ -4079,10 +4492,13 @@ class FreeTraceGUI(QMainWindow):
                          "direction", "isotropy", "anisotropy", "orientation"],
             "question": "What are the angle and polar angle plots?",
             "answer": (
-                "The angle plot shows the deflection angle (0°–180°) between consecutive "
-                "step pairs (both steps must be Δt = 1). The polar angle plot shows the "
-                "turning angle (0°–360°). For isotropic Brownian motion, both distributions "
-                "should be uniform. Deviations reveal directed motion or confinement."
+                "The angle plot shows the turning angle (0°–180°) between two steps that follow "
+                "each other: 0° means the molecule goes straight on, 180° means it turns back. "
+                "Persistent (superdiffusive) motion favours angles near 0°, anticorrelated "
+                "(subdiffusive) motion favours angles near 180°, and Brownian motion gives a flat "
+                "distribution. The polar angle plot shows the same turning angle with its sign "
+                "(0°–360°, 0° = straight on). An angle needs three points in three frames in a "
+                "row: the steps on either side of a missing frame give no angle."
             ),
         },
         {
@@ -4092,7 +4508,7 @@ class FreeTraceGUI(QMainWindow):
             "answer": (
                 "EA-SD (Ensemble-Averaged Squared Displacement) computes, at each time "
                 "point, the squared displacement from the trajectory origin, averaged over "
-                "all trajectories. It characterises how particles spread over time. A linear "
+                "all trajectories. It characterises how molecules spread over time. A linear "
                 "EA-SD indicates Brownian diffusion; sub-linear indicates confinement; "
                 "super-linear indicates directed motion. Note: SD here stands for Squared "
                 "Displacement, not standard deviation."
@@ -4205,7 +4621,7 @@ class FreeTraceGUI(QMainWindow):
             "question": "What does the progress bar show during execution?",
             "answer": (
                 "During execution, the progress bar shows the current stage and completion "
-                "percentage. The stages are: Localization (0–40%), Tracking (40–70%), "
+                "percentage. The stages are: Localisation (0–40%), Tracking (40–70%), "
                 "H estimation (70–90%), and K estimation (90–95%). An elapsed timer is shown "
                 "to the right of the bar, along with an estimated time remaining (ETA) based "
                 "on the recent progress rate. The ETA adapts to each stage's speed — it will "
@@ -4238,13 +4654,13 @@ class FreeTraceGUI(QMainWindow):
         {
             "keywords": ["auto run", "auto statistics", "automatic", "load data",
                          "run statistics", "preprocessing"],
-            "question": "Do I need to manually click 'Run Statistics' after loading data?",
+            "question": "Do I need to click 'Run Basic Stats' after loading data?",
             "answer": (
                 "No. Both the Basic Stats and Advanced Stats tabs automatically run their "
                 "preprocessing as soon as data is loaded. You do not need to click 'Run "
-                "Statistics' or 'Run Advanced Stats' — the results appear automatically "
+                "Basic Stats' or 'Run Advanced Stats' — the results appear automatically "
                 "after loading. You can still re-run manually if you change parameters "
-                "like pixel size or frame rate."
+                "like pixel size or frame interval."
             ),
         },
     ]  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
@@ -4414,26 +4830,43 @@ class FreeTraceGUI(QMainWindow):
     def _search_qa(self, query: str):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-21
         """Search predefined Q&A by keyword + fuzzy matching. Returns (question, answer) or None."""
         from difflib import SequenceMatcher
+        import re
         query_lower = query.lower()
-        query_words = [w for w in query_lower.split() if len(w) > 2]
+        query_words = [w.strip("?.,!'\"") for w in query_lower.split()]
+        query_words = [w for w in query_words if len(w) > 2]
+        _COMMON_WORDS = {"what", "how", "why", "when", "where", "which", "the", "are", "does", "did", "can",
+                         "and", "for", "with", "you", "need", "use", "this", "that", "from", "have", "has",
+                         "there", "work", "works", "mean", "means", "there", "about", "should", "will"}
         best_match = None
         best_score = 0.0
         for qa in self._PREDEFINED_QA:
             score = 0.0
             # Exact keyword match (strongest signal)
             for kw in qa["keywords"]:
-                if kw in query_lower:
-                    score += 2.0
+                kw_l = kw.lower()
+                # the keyword as whole word(s): "sign" must not match "design", "line" not "baseline"
+                if re.search(r'(?<![a-z0-9_])' + re.escape(kw_l) + r'(?![a-z0-9_])', query_lower):
+                    score += 2.0 * len(kw_l.split())      # "localisation precision" beats "localisation"
             # Fuzzy keyword match (handles typos)
+            # (only for longer words: short ones resemble too many keywords by chance, "windows" ~ "window")
             for word in query_words:
+                if len(word) < 5 or word in _COMMON_WORDS or word == "windows":
+                    continue
                 for kw in qa["keywords"]:
-                    for kw_part in kw.split():
+                    for kw_part in kw.lower().split():
+                        if word == kw_part:
+                            continue                      # counted above as an exact keyword, or part of one
                         ratio = SequenceMatcher(None, word, kw_part).ratio()
-                        if ratio >= 0.75:
+                        if ratio >= 0.8 and abs(len(word) - len(kw_part)) <= 1:
                             score += ratio
             # Word overlap with question text
-            q_words = qa["question"].lower().split()
+            # (words every question holds say nothing about its subject)
+            common = _COMMON_WORDS
+            q_words = [qw.strip("?.,'\"") for qw in qa["question"].lower().split()]
+            q_words = [qw for qw in q_words if qw not in common]
             for word in query_words:
+                if word in common:
+                    continue
                 if word in q_words:
                     score += 0.5
                 else:
@@ -4616,7 +5049,7 @@ class FreeTraceGUI(QMainWindow):
         self._analysis_tabs.addTab(self._build_class_tab(), "Class")
         self._analysis_tabs.addTab(self._build_roi_tab(), "ROI")  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
         self._analysis_tabs.addTab(self._build_basic_stats_tab(), "Basic Stats")
-        self._analysis_tabs.addTab(self._build_adv_stats_tab(), "Adv Stats")
+        self._analysis_tabs.addTab(self._build_adv_stats_tab(), "Advanced Stats")
         self._analysis_tabs.addTab(self._build_viz_tab(), "Viz")  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
         self._analysis_tabs.currentChanged.connect(self._on_analysis_tab_changed)
         layout.addWidget(self._analysis_tabs)
@@ -4736,10 +5169,12 @@ class FreeTraceGUI(QMainWindow):
             "<p><b>Keyboard shortcuts:</b> Press <b>R</b>, <b>E</b>, <b>L</b>, or <b>S</b> "
             "to switch to Rectangle, Ellipse, Line, or Select mode. "
             "Press <b>Delete</b> or <b>Backspace</b> to remove the currently selected shape.</p>"
-            "<p><b>Selecting &amp; editing shapes:</b> Click on any existing shape (in any mode) "
-            "to select it. Yellow square handles appear at the corners for resizing, "
+            "<p><b>Selecting &amp; editing shapes:</b> Choose <b>Select</b> as shape mode and click on "
+            "a shape to select it. Yellow square handles appear at the corners for resizing, "
             "and a cyan circle handle above the shape for rotating. Drag the shape body "
-            "to move it. Resize is symmetric around the shape centre.</p>"
+            "to move it. Resize is symmetric around the shape centre. In the drawing modes a "
+            "drag always draws a new shape, also when it starts inside an existing one (e.g. "
+            "a nucleus inside a cell).</p>"
             "<p><b>Rotation:</b> Drag the cyan rotation handle to rotate rectangles and ellipses "
             "around their centre. Hold <b>Shift</b> while rotating to snap to 15° increments. "
             "The rotation angle is preserved when saving/loading ROI "
@@ -4772,14 +5207,27 @@ class FreeTraceGUI(QMainWindow):
             "<p><b>Jump Distance</b> — Per-step Euclidean displacement √(Δx² + Δy²), Δt = 1 only. "
             "Assumes isotropic motion.</p>"
             "<p><b>Mean Jump Distance</b> — Average jump distance per trajectory (one value per trajectory).</p>"
-            "<p><b>Duration</b> — Total observation time in frames: the sum of frame differences "  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-20
+            "<p><b>Duration</b> — Total observation time, in seconds: (last frame − first frame) × frame "
+            "interval (it is in frames as long as the frame interval box holds 1). The histogram has one bar "
+            "per frame step. It is the sum of the frame differences "  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-20
             "across the trajectory (last frame − first frame).</p>"
             "<p><b>EA-SD</b> — Ensemble-Averaged Squared Displacement: at each time point, "  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-20
             "the squared displacement from the trajectory origin is averaged over all "
-            "trajectories. Here, SD stands for Squared Displacement, not standard deviation.</p>"
-            "<p><b>Angle / Polar Angle</b> — Deflection angle (0°–180°) and signed turning "
-            "angle (0°–360°) between consecutive step pairs, both Δt = 1. "
-            "Uniform if isotropic &amp; Brownian.</p>"
+            "trajectories. Here, SD stands for Squared Displacement, not standard deviation. "
+            "The plotted values are the squared displacement divided by 4 (twice the number of "
+            "dimensions): for a molecule following MSD = 4·K·t^(2H), the curve then reads "
+            "K·t^(2H), so its value at one frame is close to K (plus the localisation noise, "
+            "about σ_loc²) and its slope on the log-log plot is 2H. The same holds for the "
+            "TA-EA-SD plots below.</p>"
+            "<p><b>Angle / Polar Angle</b> — Turning angle (0°–180°) and signed turning angle "
+            "(0°–360°) between two steps that follow each other, both over exactly one frame "
+            "(three points in three frames in a row). 0° = the molecule goes straight on, 180° = "
+            "it turns back: persistent (superdiffusive) motion favours 0°, anticorrelated "
+            "(subdiffusive) motion favours 180°. Uniform if isotropic &amp; Brownian.</p>"
+            "<p><b>Missing frames</b> — A molecule is not always seen in every frame of its "
+            "trajectory. Every quantity is computed from positions at their true frames: a step "
+            "needs two frames in a row, an angle or a displacement ratio three, and whatever "
+            "would need a missing frame is left out.</p>"
             "<p><b>TA-EA-SD (Time-Averaged Ensemble-Averaged Squared Displacement)</b> — "  # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
             "For each trajectory, the squared displacement at lag τ is averaged over all "
             "valid time windows of size τ (the <i>time-average</i>). These per-trajectory "
@@ -4956,7 +5404,24 @@ class FreeTraceGUI(QMainWindow):
             "sums to 100%, smaller datasets sum proportionally less. This preserves "
             "population size information when comparing datasets.</p>"
         )
-        container_layout.addWidget(help_text)
+        # One label per section (the text is cut at its <h3> headings), so that the list of contents above the
+        # page can scroll to a section.
+        import re as _re, html as _html
+        help_sections = []
+        for part in _re.split(r'(?=<h3)', help_text.text()):
+            if not part.strip():
+                continue
+            section_label = QLabel()
+            section_label.setWordWrap(True)
+            section_label.setTextFormat(Qt.TextFormat.RichText)
+            section_label.setOpenExternalLinks(True)
+            section_label.setStyleSheet("color:#cccccc; font-size:13px; padding:4px 20px;")
+            section_label.setText(part)
+            container_layout.addWidget(section_label)
+            heading = _re.match(r'\s*<h3[^>]*>(.*?)</h3>', part, _re.S)
+            if heading:
+                help_sections.append((_html.unescape(_re.sub(r'<[^>]+>', '', heading.group(1))).strip(), section_label))
+        help_text.deleteLater()
 
         # Adv Stats panel-by-panel guide (moved from former popup) // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
         adv_stats_panel_guide = QLabel()
@@ -4965,9 +5430,30 @@ class FreeTraceGUI(QMainWindow):
         adv_stats_panel_guide.setStyleSheet("color:#cccccc; font-size:13px; padding:0 20px 12px 20px;")
         adv_stats_panel_guide.setText(self._adv_stats_help_html())
         container_layout.addWidget(adv_stats_panel_guide)
+        help_sections.append(("Advanced Stats — panel guide", adv_stats_panel_guide))
         # End modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
 
         container_layout.addStretch()
+        contents_row = QWidget()
+        contents_layout = QHBoxLayout(contents_row)
+        contents_layout.setContentsMargins(12, 4, 12, 4)
+        contents_layout.addWidget(QLabel("Contents:"))
+        self._help_contents = QComboBox()
+        self._help_contents.setToolTip("Choose a section of the help to jump to it.")
+        self._help_contents.addItem("Jump to a section…")
+        for section_title, _label in help_sections:
+            self._help_contents.addItem(section_title)
+        self._help_sections = help_sections
+        self._help_scroll = scroll
+
+        def _jump_to_help_section(index):
+            if index >= 1:
+                target = self._help_sections[index - 1][1]
+                self._help_scroll.verticalScrollBar().setValue(max(0, target.y() - 6))
+                self._help_contents.setCurrentIndex(0)
+        self._help_contents.activated.connect(_jump_to_help_section)
+        contents_layout.addWidget(self._help_contents, 1)
+        layout.addWidget(contents_row)
         scroll.setWidget(container)
         layout.addWidget(scroll)
 
@@ -4988,6 +5474,18 @@ class FreeTraceGUI(QMainWindow):
         """Rescale help image when the Help tab becomes visible."""
         if self._analysis_tabs.tabText(index) == "Help":
             QTimer.singleShot(0, self._rescale_help_image)
+        elif self._analysis_tabs.tabText(index) == "Class":
+            QTimer.singleShot(0, self._refit_class_trajectories)
+
+    def _refit_class_trajectories(self):
+        """The trajectory panels of the Class tab are laid out for the size their frame has at that moment (the
+        first time, the tab may still be hidden). They are laid out again when the tab is shown or the window
+        resized, so that no part of the field of view is cut off."""
+        if getattr(self, '_loaded_datasets', None) and hasattr(self, '_traj_scroll'):
+            size = (self._traj_scroll.viewport().width(), self._traj_scroll.viewport().height())
+            if getattr(self, '_traj_laid_out_for', None) != size:
+                self._traj_laid_out_for = size
+                self._draw_trajectories()
 
     # ---- Class sub-tab (H-K gating) --------------------------------------
     def _build_class_tab(self):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
@@ -5166,7 +5664,7 @@ class FreeTraceGUI(QMainWindow):
         hk_roi_layout = QVBoxLayout(hk_roi_container)
         hk_roi_layout.setContentsMargins(0, 0, 0, 0)
         hk_roi_layout.setSpacing(2)
-        self._roi_hk_title = QLabel("H-K Scatter Colored by ROI")
+        self._roi_hk_title = QLabel("H-K Scatter Coloured by ROI")
         self._roi_hk_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._roi_hk_title.setStyleSheet("color:#ccc; font-size:12px; font-weight:bold; padding:4px;")
         hk_roi_layout.addWidget(self._roi_hk_title)
@@ -5233,16 +5731,25 @@ class FreeTraceGUI(QMainWindow):
         self._stats_pixelsize.setDecimals(4)
         self._stats_pixelsize.setSingleStep(0.01)
         toolbar.addWidget(self._stats_pixelsize)
+        # Units of the axes: pixels and frames as long as the two boxes were never set (they then hold 1.0 and
+        # the numbers ARE in pixels and frames), micrometres and seconds once the user has set them.
+        self._stats_px_set = False
+        self._stats_dt_set = False
+        self._stats_units = ('px', 'frames')
+        self._stats_pixelsize.valueChanged.connect(lambda _v: setattr(self, '_stats_px_set', True))
+        self._stats_pixelsize.editingFinished.connect(lambda: setattr(self, '_stats_px_set', True))
 
-        toolbar.addWidget(QLabel("Frame rate (s):"))
+        toolbar.addWidget(QLabel("Frame interval (s):"))
         self._stats_framerate = QDoubleSpinBox()
         self._stats_framerate.setRange(0.0001, 10.0)
         self._stats_framerate.setValue(1.0)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
         self._stats_framerate.setDecimals(4)
         self._stats_framerate.setSingleStep(0.001)
         toolbar.addWidget(self._stats_framerate)
+        self._stats_framerate.valueChanged.connect(lambda _v: setattr(self, '_stats_dt_set', True))
+        self._stats_framerate.editingFinished.connect(lambda: setattr(self, '_stats_dt_set', True))
 
-        toolbar.addWidget(QLabel("Min traj length:"))
+        toolbar.addWidget(QLabel("Min trajectory length:"))
         self._stats_cutoff = QSpinBox()
         self._stats_cutoff.setRange(1, 9999)
         self._stats_cutoff.setValue(3)
@@ -5287,7 +5794,7 @@ class FreeTraceGUI(QMainWindow):
         self._stats_plot_layout.setContentsMargins(4, 4, 4, 4)
         self._stats_plot_layout.setSpacing(4)
 
-        self._stats_placeholder = QLabel("Load data and click 'Run Basic Stats' to generate plots.")
+        self._stats_placeholder = QLabel("Load data to see the plots: the analysis starts by itself after loading.")
         self._stats_placeholder.setWordWrap(True)
         self._stats_placeholder.setStyleSheet("color:#888; font-size:14px; padding:20px;")
         self._stats_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -5306,6 +5813,8 @@ class FreeTraceGUI(QMainWindow):
 
     def _on_stats_load_data(self):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
         """Load data for Basic Stats — traces required, diffusion optional."""
+        if self._stats_worker is not None and self._stats_worker.isRunning():
+            return                                # the data loaded before are still being analysed
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Select FreeTrace output CSV(s)", "",
             "CSV files (*_traces.csv *_diffusion.csv);;All files (*)",
@@ -5313,9 +5822,15 @@ class FreeTraceGUI(QMainWindow):
         if not paths:
             return
         paths = sorted(paths)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
+        previous_datasets = list(self._stats_datasets)
         self._stats_datasets.clear()
         for p in paths:
             self._load_stats_data_from_file(p)
+        if not self._stats_datasets:
+            # nothing could be loaded (a message was shown): the data on screen stay the loaded data, so
+            # that the display, the exports and the saved plots go on meaning the same thing
+            self._stats_datasets = previous_datasets
+            return
         self._stats_datasets.sort(key=lambda ds: ds['video_name'])
         n = len(self._stats_datasets)
         if n > 0:  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
@@ -5325,11 +5840,11 @@ class FreeTraceGUI(QMainWindow):
                 fname = self._stats_datasets[0]['video_name']
                 self._stats_info_label.setText(
                     f"Loaded {total_traj} trajectories from '{fname}'"
-                    f" ({has_diff} with diffusion data).")
+                    f" ({has_diff} of them with a diffusion file).")
             else:
                 self._stats_info_label.setText(
                     f"Loaded {total_traj} trajectories from {n} videos"
-                    f" ({has_diff} with diffusion data).")
+                    f" ({has_diff} of them with a diffusion file).")
             self._on_run_preprocessing()  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
 
     def _load_stats_data_from_file(self, selected_path):
@@ -5388,6 +5903,8 @@ class FreeTraceGUI(QMainWindow):
         if self._stats_worker is not None and self._stats_worker.isRunning():
             return
 
+        # the units of this run (the plots keep them even if a box is changed before the next run)
+        self._stats_units = ('μm' if self._stats_px_set else 'px', 's' if self._stats_dt_set else 'frames')
         # Build per-dataset tuples: (name, merged_df, has_diffusion)
         dataset_tuples = []
         for ds in self._stats_datasets:
@@ -5407,6 +5924,7 @@ class FreeTraceGUI(QMainWindow):
             dataset_tuples.append((ds['video_name'], merged, has_diff))
 
         self._stats_run_btn.setEnabled(False)
+        self._stats_load_btn.setEnabled(False)
         self._stats_status_label.setText("Preprocessing...")
         self._stats_worker = StatsWorker(
             dataset_tuples, self._stats_pixelsize.value(), self._stats_framerate.value(),
@@ -5421,10 +5939,30 @@ class FreeTraceGUI(QMainWindow):
 
     def _stats_worker_error(self, msg):
         self._stats_run_btn.setEnabled(True)
+        self._stats_load_btn.setEnabled(True)
         self._stats_status_label.setText(f"Error: {msg}")
+        # the plots on screen belong to an earlier run: they must not stay under the name of the data loaded now
+        for canvas in self._stats_canvases:
+            canvas.setParent(None)
+            canvas.deleteLater()
+        self._stats_canvases.clear()
+        while self._stats_plot_layout.count():
+            item = self._stats_plot_layout.takeAt(0)
+            old_widget = item.widget()
+            if old_widget:
+                old_widget.setParent(None)
+                old_widget.deleteLater()
+        note = QLabel(f"No plots: {msg}")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#ff8800; font-size:14px; padding:20px;")
+        self._stats_plot_layout.addWidget(note)
+        self._stats_plot_layout.addStretch()
+        self._stats_results = None
+        self._stats_save_btn.setEnabled(False)
 
     def _stats_worker_finished(self, results_list):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
         self._stats_run_btn.setEnabled(True)
+        self._stats_load_btn.setEnabled(True)
         self._stats_status_label.setText("Done.")
         self._stats_results = results_list
         self._stats_save_btn.setEnabled(True)
@@ -5445,6 +5983,8 @@ class FreeTraceGUI(QMainWindow):
                 w.deleteLater()
 
         n_datasets = len(results_list)
+        len_u, time_u = getattr(self, '_stats_units', ('px', 'frames'))      # units of the run that is drawn
+        K_UNIT = 'px²/frame^2H'          # K of the result file is never converted
         single = (n_datasets == 1)
         common_norm = self._stats_common_norm.isChecked()  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
         show_legend = self._stats_legend_cb.isChecked()  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
@@ -5506,6 +6046,8 @@ class FreeTraceGUI(QMainWindow):
             all_vals = pd.concat([df_getter(r) for r in results_list], ignore_index=True).dropna()
             if len(all_vals) > 0:
                 vmin, vmax = all_vals.min(), all_vals.max()
+                if vmin == vmax:                     # a single value: bins around it (equal edges are refused)
+                    vmin, vmax = (vmin * 0.9, vmax * 1.1) if (log_scale and vmin > 0) else (vmin - 0.5, vmax + 0.5)
                 if log_scale and vmin > 0:
                     return np.geomspace(vmin, vmax, n_bins + 1)
                 return np.linspace(vmin, vmax, n_bins + 1)
@@ -5588,11 +6130,11 @@ class FreeTraceGUI(QMainWindow):
         html += "<tr style='border-bottom:1px solid #555;'>"
         html += "<th style='padding:4px 12px;'>Dataset</th>"
         html += "<th style='padding:4px 12px;'>State</th><th style='padding:4px 12px;'>Count</th>"
-        html += "<th style='padding:4px 12px;'>Mean Jump Dist</th>"
-        html += "<th style='padding:4px 12px;'>Mean Duration</th>"
+        html += f"<th style='padding:4px 12px;'>Mean jump distance ({len_u})</th>"
+        html += f"<th style='padding:4px 12px;'>Mean duration ({time_u})</th>"
         if any_has_diff:
             html += "<th style='padding:4px 12px;'>Mean H</th><th style='padding:4px 12px;'>Median H</th>"
-            html += "<th style='padding:4px 12px;'>Mean K</th><th style='padding:4px 12px;'>Median K</th>"
+            html += f"<th style='padding:4px 12px;'>Mean K ({K_UNIT})</th><th style='padding:4px 12px;'>Median K ({K_UNIT})</th>"
         html += "</tr>"
         for r in results_list:
             ad1 = r['analysis_data1']
@@ -5690,7 +6232,10 @@ class FreeTraceGUI(QMainWindow):
                 all_k = pd.concat([r['analysis_data1']['K'][r['analysis_data1']['K'] > 0]
                                    for r in results_list if r['has_diffusion'] and 'K' in r['analysis_data1'].columns],
                                   ignore_index=True).dropna()
-                k_default_bins = list(np.geomspace(all_k.min(), all_k.max(), 51)) if len(all_k) > 0 else 50
+                if len(all_k) > 0 and all_k.min() == all_k.max():
+                    k_default_bins = list(np.geomspace(all_k.min() * 0.9, all_k.max() * 1.1, 51))
+                else:
+                    k_default_bins = list(np.geomspace(all_k.min(), all_k.max(), 51)) if len(all_k) > 0 else 50
             else:
                 k_default_bins = _bins_safe('K', 50)
             from scipy.stats import gaussian_kde
@@ -5713,20 +6258,21 @@ class FreeTraceGUI(QMainWindow):
                             patch.set_linewidth(0.5)
                         # KDE in log space (seaborn's kde computes in linear space, distorts on log axis)
                         log_k = np.log10(k_vals.values)
-                        kde = gaussian_kde(log_k)
-                        x_log = np.linspace(log_k.min(), log_k.max(), 200)
-                        kde_density = kde(x_log)
-                        bin_w = np.mean(np.diff(log_k_edges)) if log_k_edges is not None else np.mean(np.diff(x_log))
-                        hkw = _hist_kwargs(k_vals, 'data1')
-                        if hkw.get('stat') == 'count' and 'weights' in hkw:
-                            kde_scaled = kde_density * bin_w * hkw['weights'][0] * len(k_vals)
-                        else:
-                            kde_scaled = kde_density * bin_w * 100
-                        ax.plot(10**x_log, kde_scaled, color=color, linewidth=1.5)
+                        if len(np.unique(log_k)) > 1:          # (a smooth curve needs at least two different values)
+                            kde = gaussian_kde(log_k)
+                            x_log = np.linspace(log_k.min(), log_k.max(), 200)
+                            kde_density = kde(x_log)
+                            bin_w = np.mean(np.diff(log_k_edges)) if log_k_edges is not None else np.mean(np.diff(x_log))
+                            hkw = _hist_kwargs(k_vals, 'data1')
+                            if hkw.get('stat') == 'count' and 'weights' in hkw:
+                                kde_scaled = kde_density * bin_w * hkw['weights'][0] * len(k_vals)
+                            else:
+                                kde_scaled = kde_density * bin_w * 100
+                            ax.plot(10**x_log, kde_scaled, color=color, linewidth=1.5)
                         stat_lines.append((_ds_label(r, st) or '', color, k_vals.mean(), k_vals.std()))
                         plotted = True
                 ax.set_xscale('log')
-                ax.set_xlabel('K')
+                ax.set_xlabel(f'K ({K_UNIT})')
                 ax.set_ylabel(hist_ylabel)
                 ax.set_title('K Distribution')
                 if need_legend and plotted:
@@ -5754,7 +6300,7 @@ class FreeTraceGUI(QMainWindow):
                                  label=_ds_label(r, st), alpha=0.5, **_hist_kwargs(subset, 'data1'))
                     stat_lines.append((_ds_label(r, st) or '', color, subset['mean_jump_d'].mean(), subset['mean_jump_d'].std()))
                     plotted = True
-            ax.set_xlabel('Mean Jump Distance (μm)')
+            ax.set_xlabel(f'Mean jump distance ({len_u})')
             ax.set_ylabel(hist_ylabel)
             ax.set_title('Mean Jump Distance')
             if need_legend and plotted:
@@ -5778,7 +6324,7 @@ class FreeTraceGUI(QMainWindow):
                                  label=_ds_label(r, st), alpha=0.5, **_hist_kwargs(subset, 'data2'))
                     stat_lines.append((_ds_label(r, st) or '', color, subset['2d_displacement'].mean(), subset['2d_displacement'].std()))
                     plotted = True
-            ax.set_xlabel('Jump Distance (μm)')
+            ax.set_xlabel(f'Jump distance ({len_u})')
             ax.set_ylabel(hist_ylabel)
             ax.set_title('Jump Distance')
             if need_legend and plotted:
@@ -5799,14 +6345,14 @@ class FreeTraceGUI(QMainWindow):
                 subset = r['analysis_data1'][r['analysis_data1']['state'] == st]
                 if len(subset) > 0:
                     sns.histplot(data=subset, x='duration', bins=_bins_safe('duration', 200),
-                                 kde=True, ax=ax, color=color,
+                                 kde=False, ax=ax, color=color,
                                  label=_ds_label(r, st), alpha=0.5, **_hist_kwargs(subset, 'data1'))
                     all_durations.extend(subset['duration'].tolist())
                     stat_lines.append((_ds_label(r, st) or '', color, subset['duration'].mean(), subset['duration'].std()))
                     plotted = True
             if all_durations:
                 ax.set_xlim(0, np.percentile(all_durations, 99))
-            ax.set_xlabel('Duration (s)')
+            ax.set_xlabel(f'Duration ({time_u})')
             ax.set_ylabel(hist_ylabel)
             ax.set_title('Duration')
             if need_legend and plotted:
@@ -5835,8 +6381,8 @@ class FreeTraceGUI(QMainWindow):
                                     subset['mean'] + subset['std'],
                                     alpha=0.15, color=color)
                     plotted = True
-            ax.set_xlabel('Time lag (s)')
-            ax.set_ylabel('EA-SD (μm²)')
+            ax.set_xlabel(f'Time lag ({time_u})')
+            ax.set_ylabel(f'EA-SD / 4 ({len_u}²)')
             ax.set_title('Ensemble-Averaged Squared Displacement')
             if need_legend and plotted:
                 ax.legend(loc='upper right')
@@ -5845,7 +6391,7 @@ class FreeTraceGUI(QMainWindow):
         self._stats_plot_layout.addWidget(msd_section)
 
         # --- Angle Distribution ---  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
-        angle_section = CollapsibleSection("Angle Distribution (consecutive frames only, Δt = 1)")
+        angle_section = CollapsibleSection("Turning Angle Distribution, 0° = straight on, 180° = turning back (consecutive frames only, Δt = 1)")
         with plt.style.context(dark_style):
             fig, ax, ax_stats = _make_fig_with_stats()
             plotted = False
@@ -5856,14 +6402,16 @@ class FreeTraceGUI(QMainWindow):
                     ang_kwargs = _hist_kwargs(subset, 'data3')
                     if not common_norm:
                         ang_kwargs = {'stat': 'proportion'}
+                    # (no smooth line: at 0 and 180 degrees it bends down by itself, as if straight and
+                    # reversing steps were rarer than the bars say)
                     sns.histplot(data=subset, x='angle', bins=_bins_safe('angle', 50),
-                                 kde=True, ax=ax, color=color,
+                                 kde=False, ax=ax, color=color,
                                  label=_ds_label(r, st), alpha=0.5, **ang_kwargs)
                     stat_lines.append((_ds_label(r, st) or '', color, subset['angle'].mean(), subset['angle'].std()))
                     plotted = True
-            ax.set_xlabel('Angle (degrees)')
+            ax.set_xlabel('Turning angle (degrees): 0 = straight on, 180 = turning back')
             ax.set_ylabel(hist_ylabel if common_norm else 'Proportion')
-            ax.set_title('Angle Distribution')
+            ax.set_title('Turning Angle Distribution')
             if need_legend and plotted:
                 ax.legend(loc='upper right')
             if stat_lines:
@@ -5875,6 +6423,7 @@ class FreeTraceGUI(QMainWindow):
         polar_section = CollapsibleSection("Polar Angle Distribution, 0°–360° (consecutive frames only, Δt = 1)")
         with plt.style.context(dark_style):
             fig = Figure(figsize=(6, 6), dpi=100)
+            fig.subplots_adjust(top=0.84, bottom=0.10)     # room for the title and for the 90° / 270° labels
             ax = fig.add_subplot(111, projection='polar')
             ax.set_facecolor('#1a1a1a')
             n_bins_polar = 36  # 10° per bin
@@ -5900,7 +6449,9 @@ class FreeTraceGUI(QMainWindow):
             if need_legend:
                 ax.legend(loc='upper left', bbox_to_anchor=(-0.35, 1.15))  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
             fig.subplots_adjust(left=0.15, right=0.85, top=0.9, bottom=0.05)
-        polar_section.add_widget(_make_canvas(fig))
+        polar_canvas = _make_canvas(fig)
+        polar_canvas.setMinimumHeight(480)        # a round plot needs the height (350 cut its title)
+        polar_section.add_widget(polar_canvas)
         self._stats_plot_layout.addWidget(polar_section)
 
         # --- TA-EA-SD (Time-Averaged Ensemble-Averaged Squared Displacement) --- // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
@@ -5925,8 +6476,8 @@ class FreeTraceGUI(QMainWindow):
                 ax.fill_between(time_arr, mean_arr - std_arr, mean_arr + std_arr,
                                 color=color, alpha=0.2)
                 plotted = True
-            ax.set_xlabel('Time lag (s)')
-            ax.set_ylabel('TA-EA-SD (μm²)')
+            ax.set_xlabel(f'Time lag ({time_u})')
+            ax.set_ylabel(f'TA-EA-SD / 4 ({len_u}²)')
             ax.set_title('TA-EA-SD')
             if need_legend and plotted:
                 ax.legend(fontsize=7, loc='best')
@@ -5956,8 +6507,8 @@ class FreeTraceGUI(QMainWindow):
                 plotted = True
             ax_log.set_xscale('log')
             ax_log.set_yscale('log')
-            ax_log.set_xlabel('Time lag (s)')
-            ax_log.set_ylabel('TA-EA-SD (μm²)')
+            ax_log.set_xlabel(f'Time lag ({time_u})')
+            ax_log.set_ylabel(f'TA-EA-SD / 4 ({len_u}²)')
             ax_log.set_title('TA-EA-SD — log-log')
             if need_legend and plotted:
                 ax_log.legend(fontsize=7, loc='best')
@@ -6017,6 +6568,31 @@ class FreeTraceGUI(QMainWindow):
                         leg.set_visible(False)
                 canvas.draw_idle()  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
 
+    def _save_named_figures(self, named_figures, save_dir):
+        """Saves (file name, figure) pairs into save_dir as they look on screen (dark background, so that the light
+        texts stay readable). Asks once before files of the same names are replaced. Returns the number of files
+        written, or None when the user keeps the existing files."""
+        paths = [(os.path.join(save_dir, name), fig) for name, fig in named_figures]
+        existing = [os.path.basename(pth) for pth, _ in paths if os.path.exists(pth)]
+        if existing:
+            shown = ", ".join(existing[:4]) + (", ..." if len(existing) > 4 else "")
+            answer = QMessageBox.question(
+                self, "Replace existing files?",
+                f"{len(existing)} of the {len(paths)} files already exist in\n{save_dir}\n({shown}).\n\nReplace them?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return None
+        for pth, fig in paths:
+            fig.savefig(pth, dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor(), transparent=False)
+        return len(paths)
+
+    @staticmethod
+    def _file_tag(names):
+        """Part of a file name that tells which data a saved file belongs to."""
+        names = [str(n) for n in names]
+        tag = names[0] if len(names) == 1 else f"{len(names)}_datasets"
+        return ''.join(c if c.isalnum() or c in '-_' else '_' for c in tag)
+
     def _on_save_stats_plots(self):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
         """Save all rendered plot canvases as PNG files to a user-selected directory."""
         if not self._stats_canvases:
@@ -6029,14 +6605,17 @@ class FreeTraceGUI(QMainWindow):
         if self._stats_results and any(r.get('has_diffusion', False) for r in self._stats_results):
             plot_names += ['H_distribution', 'K_distribution']
         plot_names += ['mean_jump_distance', 'jump_distance', 'duration',
-                       'ensemble_averaged_SD', 'angle_distribution', 'polar_angle_distribution']
-        saved = 0
+                       'ensemble_averaged_SD', 'turning_angle_distribution', 'polar_angle_distribution',
+                       'time_averaged_SD', 'time_averaged_SD_loglog']
+        tag = self._file_tag([r['name'] for r in (self._stats_results or [])] or ['data'])
+        named = []
         for i, canvas in enumerate(self._stats_canvases):
-            name = plot_names[i] if i < len(plot_names) else f'plot_{i}'
-            path = os.path.join(save_dir, f'{name}.png')
-            canvas.figure.savefig(path, dpi=150, bbox_inches='tight',
-                                  transparent=True)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
-            saved += 1
+            name = plot_names[i] if i < len(plot_names) else f'displacement_ratio_{i - len(plot_names) + 1}'
+            named.append((f'{tag}_{name}.png', canvas.figure))
+        saved = self._save_named_figures(named, save_dir)
+        if saved is None:
+            self._stats_status_label.setText("Nothing saved: the existing files were kept.")
+            return
         self._stats_status_label.setText(f"Saved {saved} plots to {save_dir}")
 
     def _on_stats_legend_toggled(self, state):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
@@ -6084,8 +6663,12 @@ class FreeTraceGUI(QMainWindow):
         self._adv_stats_pixelsize.setDecimals(4)
         self._adv_stats_pixelsize.setSingleStep(0.01)
         row1.addWidget(self._adv_stats_pixelsize)
+        self._adv_stats_px_set = False                # (as in Basic Stats: px until the box is set)
+        self._adv_stats_len_unit = 'px'
+        self._adv_stats_pixelsize.valueChanged.connect(lambda _v: setattr(self, '_adv_stats_px_set', True))
+        self._adv_stats_pixelsize.editingFinished.connect(lambda: setattr(self, '_adv_stats_px_set', True))
 
-        row1.addWidget(QLabel("Frame rate (s):"))
+        row1.addWidget(QLabel("Frame interval (s):"))
         self._adv_stats_framerate = QDoubleSpinBox()
         self._adv_stats_framerate.setRange(0.0001, 10.0)
         self._adv_stats_framerate.setValue(1.0)
@@ -6093,7 +6676,7 @@ class FreeTraceGUI(QMainWindow):
         self._adv_stats_framerate.setSingleStep(0.001)
         row1.addWidget(self._adv_stats_framerate)
 
-        row1.addWidget(QLabel("Min traj length:"))
+        row1.addWidget(QLabel("Min trajectory length:"))
         self._adv_stats_cutoff = QSpinBox()
         self._adv_stats_cutoff.setRange(1, 9999)
         self._adv_stats_cutoff.setValue(3)
@@ -6174,7 +6757,7 @@ class FreeTraceGUI(QMainWindow):
         self._adv_stats_plot_layout.setContentsMargins(4, 4, 4, 4)
         self._adv_stats_plot_layout.setSpacing(4)
 
-        self._adv_stats_placeholder = QLabel("Load data and click 'Run Advanced Stats' to generate plots.")
+        self._adv_stats_placeholder = QLabel("Load data to see the plots: the analysis starts by itself after loading.")
         self._adv_stats_placeholder.setWordWrap(True)
         self._adv_stats_placeholder.setStyleSheet("color:#888; font-size:14px; padding:20px;")
         self._adv_stats_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -6248,18 +6831,18 @@ class FreeTraceGUI(QMainWindow):
         self._viz_panel_layout.setSpacing(4)
 
         # --- Panel 1: Trajectory Color Map ---
-        section = CollapsibleSection("Trajectory Color Map")
+        section = CollapsibleSection("Trajectory Colour Map")
         section.set_font_size(12)
 
         # Controls row: Color by, Colormap, Min spin, Max spin
         ctrl_row = QHBoxLayout()
-        ctrl_row.addWidget(QLabel("Color by:"))
+        ctrl_row.addWidget(QLabel("Colour by:"))
         self._viz_color_combo = QComboBox()
         self._viz_color_combo.addItems(["H", "log K"])
         self._viz_color_combo.currentTextChanged.connect(self._on_viz_color_changed)
         self._viz_color_combo.setFixedWidth(80)
         ctrl_row.addWidget(self._viz_color_combo)
-        ctrl_row.addWidget(QLabel("Colormap:"))
+        ctrl_row.addWidget(QLabel("Colour map:"))
         self._viz_cmap_combo = QComboBox()
         self._viz_cmap_combo.addItems(list(self._VIZ_COLORMAPS.keys()))
         self._viz_cmap_combo.currentTextChanged.connect(self._on_viz_cmap_changed)
@@ -6285,7 +6868,7 @@ class FreeTraceGUI(QMainWindow):
         self._viz_max_spin.valueChanged.connect(self._on_viz_spin_changed)
         ctrl_row.addWidget(self._viz_max_spin)
         ctrl_row.addSpacing(12)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-27
-        ctrl_row.addWidget(QLabel("Min len:"))
+        ctrl_row.addWidget(QLabel("Min trajectory length:"))
         self._viz_minlen_spin = QSpinBox()
         self._viz_minlen_spin.setRange(1, 9999)
         self._viz_minlen_spin.setValue(3)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-27
@@ -6482,6 +7065,12 @@ class FreeTraceGUI(QMainWindow):
         # Default display range: 2.5–97.5 percentile
         q_low = float(np.percentile(valid, 2.5))
         q_high = float(np.percentile(valid, 97.5))
+        if self._viz_color_combo.currentText() == "H":
+            # H lies between 0 and 1 for every dataset: the colours and the slider cover that whole range by
+            # default, so that a colour means the same H in every picture
+            dmin, dmax = 0.0, 1.0
+            self._viz_data_min, self._viz_data_max = dmin, dmax
+            q_low, q_high = 0.0, 1.0
         rng = dmax - dmin
         low_frac = (q_low - dmin) / rng if rng > 1e-12 else 0.0
         high_frac = (q_high - dmin) / rng if rng > 1e-12 else 1.0
@@ -6613,7 +7202,10 @@ class FreeTraceGUI(QMainWindow):
         x_data_range = max(x_max - x_min, 1e-12)
         y_data_range = max(y_max - y_min, 1e-12)
 
+        min_len = self._viz_minlen_spin.value() if hasattr(self, '_viz_minlen_spin') else 1
         for i, (sxs_orig, sys_orig) in enumerate(self._viz_screen_segs):
+            if len(sxs_orig) < min_len:
+                continue                                  # hidden on screen by "Min len": not in the saved picture either
             if nan_mask[i] if i < len(nan_mask) else True:
                 color = QColor(80, 80, 80, 60)
             else:
@@ -6867,7 +7459,7 @@ class FreeTraceGUI(QMainWindow):
 
         # Title
         mode = self._viz_color_combo.currentText()
-        title = self._viz_cbar_scene.addSimpleText(mode)
+        title = self._viz_cbar_scene.addSimpleText('log₁₀ K' if mode == 'log K' else mode)
         title.setBrush(QColor(200, 200, 200))
         font = title.font()
         font.setBold(True)
@@ -6880,6 +7472,8 @@ class FreeTraceGUI(QMainWindow):
 
     def _on_adv_stats_load_data(self):
         """Load data for Advanced Stats — only _traces.csv needed."""
+        if self._adv_stats_worker is not None and self._adv_stats_worker.isRunning():
+            return                                # the data loaded before are still being analysed
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Select FreeTrace traces CSV(s)", "",
             "CSV files (*_traces.csv);;All files (*)",
@@ -6887,12 +7481,20 @@ class FreeTraceGUI(QMainWindow):
         if not paths:
             return
         paths = sorted(paths)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
+        previous_datasets = list(self._adv_stats_datasets)
+        previous_sigma = self._adv_stats_sigma_loc.value()
         self._adv_stats_datasets.clear()
         # the box is filled again from the files loaded now: a value left by the data loaded before must not
         # be applied to them (a file without amp / noise_sd leaves it at 0 = no sigma_loc)
         self._adv_stats_sigma_loc.setValue(0.0)
         for p in paths:
             self._load_adv_stats_data_from_file(p)
+        if not self._adv_stats_datasets:
+            # nothing could be loaded (a message was shown): the data on screen stay the loaded data, so
+            # that the display, the exports and the saved plots go on meaning the same thing
+            self._adv_stats_datasets = previous_datasets
+            self._adv_stats_sigma_loc.setValue(previous_sigma)
+            return
         self._adv_stats_datasets.sort(key=lambda ds: ds['video_name'])
         n = len(self._adv_stats_datasets)
         # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
@@ -6921,11 +7523,10 @@ class FreeTraceGUI(QMainWindow):
                     ds['sigma_loc_px'][np.isfinite(ds['sigma_loc_px'])]
                     for ds in datasets_with_crlb if ds.get('sigma_loc_px') is not None
                 ]) if any(ds.get('sigma_loc_px') is not None for ds in datasets_with_crlb) else np.array([])
-                px_um = self._adv_stats_pixelsize.value() if hasattr(self, '_adv_stats_pixelsize') else None
-                if all_sigma_px.size > 0 and px_um:
-                    med_nm = float(np.median(all_sigma_px)) * px_um * 1000.0
-                    rms_nm = float(np.sqrt(np.mean(all_sigma_px ** 2))) * px_um * 1000.0
-                    sigma_str = f"σ_loc median={med_nm:.1f} nm, RMS={rms_nm:.1f} nm"
+                if all_sigma_px.size > 0:
+                    # in pixels: a value in nm would need the pixel size, which is typed or read only after loading
+                    sigma_str = (f"σ_loc median={float(np.median(all_sigma_px)):.4f} px, "
+                                 f"RMS={float(np.sqrt(np.mean(all_sigma_px ** 2))):.4f} px")
                     # an RMS carried by a few spots, or larger than 2 pixels, is not a usable precision: say so
                     med_px = float(np.median(all_sigma_px)); rms_px = float(np.sqrt(np.mean(all_sigma_px ** 2)))
                     if rms_px > 2.0 or rms_px > 3.0 * med_px:
@@ -7056,7 +7657,7 @@ class FreeTraceGUI(QMainWindow):
                 'sigma_loc_median_px': sigma_loc_median_px,
                 'sigma_loc_rms_px': sigma_loc_rms_px,
                 'I_tot_arr': I_tot_arr,                        # volume of the fitted Gaussian per spot
-                'psf_sigma_px_arr': psf_sigma_px_arr,           # PSF size per spot (for Thompson line)
+                'psf_sigma_px_arr': psf_sigma_px_arr,           # width of the fitted Gaussian per spot
                 # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
                 'crlb_source': crlb_source if has_crlb_cols else None,
                 # End modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
@@ -7143,11 +7744,14 @@ class FreeTraceGUI(QMainWindow):
             if sigma_loc_spin > 0:
                 sigma_loc_rms_per_dataset.append(sigma_loc_spin)
             else:
-                vals = [float(ds.get('sigma_loc_rms_px')) for ds in self._adv_stats_datasets
-                        if ds.get('sigma_loc_rms_px') is not None
-                        and np.isfinite(ds.get('sigma_loc_rms_px'))]
-                if vals:
-                    sigma_loc_rms_per_dataset.append(float(np.sqrt(np.mean(np.asarray(vals) ** 2))))
+                # root mean square over all spots of all files (a file with many spots weighs more than one
+                # with few), the same pooling as within one file and as the line under the toolbar
+                vals = [np.asarray(ds['sigma_loc_px'], dtype=np.float64) for ds in self._adv_stats_datasets
+                        if ds.get('sigma_loc_px') is not None]
+                vals = np.concatenate(vals) if vals else np.array([])
+                vals = vals[np.isfinite(vals)]
+                if vals.size:
+                    sigma_loc_rms_per_dataset.append(float(np.sqrt(np.mean(vals ** 2))))
                 else:
                     sigma_loc_rms_per_dataset.append(None)
         else:
@@ -7161,7 +7765,9 @@ class FreeTraceGUI(QMainWindow):
                 else:
                     sigma_loc_rms_per_dataset.append(ds.get('sigma_loc_rms_px'))
 
+        self._adv_stats_len_unit = 'μm' if self._adv_stats_px_set else 'px'
         self._adv_stats_run_btn.setEnabled(False)
+        self._adv_stats_load_btn.setEnabled(False)
         merged_run = len(self._adv_stats_datasets) > 1
         self._adv_stats_status_label.setText(
             "Processing (merged)..." if merged_run else "Processing...")
@@ -7180,10 +7786,31 @@ class FreeTraceGUI(QMainWindow):
 
     def _adv_stats_worker_error(self, msg):
         self._adv_stats_run_btn.setEnabled(True)
+        self._adv_stats_load_btn.setEnabled(True)
         self._adv_stats_status_label.setText(f"Error: {msg}")
+        # the plots on screen belong to an earlier run: they must not stay under the name of the data loaded now
+        for canvas in self._adv_stats_canvases:
+            canvas.setParent(None)
+            canvas.deleteLater()
+        self._adv_stats_canvases.clear()
+        while self._adv_stats_plot_layout.count():
+            item = self._adv_stats_plot_layout.takeAt(0)
+            old_widget = item.widget()
+            if old_widget:
+                old_widget.setParent(None)
+                old_widget.deleteLater()
+        note = QLabel(f"No plots: {msg}")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#ff8800; font-size:14px; padding:20px;")
+        self._adv_stats_plot_layout.addWidget(note)
+        self._adv_stats_plot_layout.addStretch()
+        self._adv_stats_results = None
+        self._adv_stats_save_btn.setEnabled(False)
+        self._adv_stats_save_data_btn.setEnabled(False)
 
     def _adv_stats_worker_finished(self, results_list):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
         self._adv_stats_run_btn.setEnabled(True)
+        self._adv_stats_load_btn.setEnabled(True)
         parts = []
         for r in results_list:
             parts.append(f"{r['name']}: {r['n_trajectories']} trajectories")
@@ -7327,7 +7954,7 @@ class FreeTraceGUI(QMainWindow):
                         stat_lines.append((f'Scale = {gf["dy"]["sigma"]:.4f}', '#66ff66', None, None))
                         stat_lines.append((f'Amplitude = {gf["dy"]["alpha"]:.4f}', '#66ff66', None, None))
 
-                ax2.set_xlabel('Displacement (μm)')
+                ax2.set_xlabel(f"Displacement ({getattr(self, '_adv_stats_len_unit', 'px')})")
                 ax2.set_ylabel('Density')
                 ax2.set_title(f'1D Displacement — Gaussian Fit — {label}')
                 ax2.legend(fontsize=7, loc='best')
@@ -7347,7 +7974,7 @@ class FreeTraceGUI(QMainWindow):
             # σ_loc is available, so the user can see WHY a scan was skipped.
             has_any_diag = any(r.get('noise_floor_per_state') for r in results_list)
             if has_any_diag:
-                section_diag = CollapsibleSection("Noise-floor diagnostic — σ_loc(I) scatter + MSD(τ=1) vs 2σ_loc²")
+                section_diag = CollapsibleSection("Noise-floor diagnostic — per-spot σ_loc vs height / noise + MSD(τ=1) vs 2σ_loc²")
                 # Look up per-dataset per-spot arrays from self._adv_stats_datasets by name. // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
                 ds_by_name = {ds['video_name']: ds for ds in getattr(self, '_adv_stats_datasets', [])}
                 px_um = self._adv_stats_pixelsize.value() if hasattr(self, '_adv_stats_pixelsize') else 1.0
@@ -7360,9 +7987,6 @@ class FreeTraceGUI(QMainWindow):
                     safe_name = ''.join(c if c.isalnum() or c in '-_' else '_' for c in name)
                     ds = ds_by_name.get(name) or {}
                     sigma_loc_px_arr = ds.get('sigma_loc_px')
-                    I_tot_arr = ds.get('I_tot_arr')
-                    psf_sigma_px_arr = ds.get('psf_sigma_px_arr')
-                    bg_var_arr = (ds['loc_df']['noise_sd'].to_numpy(dtype=np.float64) ** 2) if (ds.get('loc_df') is not None and 'noise_sd' in ds['loc_df'].columns) else None
 
                     # 3-column layout: scatter | bar | stats text
                     fig_nf = Figure(figsize=(13, 4.5), dpi=100, constrained_layout=True)
@@ -7372,34 +7996,35 @@ class FreeTraceGUI(QMainWindow):
                     ax_nf_stats = fig_nf.add_subplot(gs[2])
                     ax_nf_stats.axis('off')
 
-                    # ---- LEFT: σ_loc (nm) vs I_tot (ADU) scatter ----
-                    if sigma_loc_px_arr is not None and I_tot_arr is not None:
-                        m = np.isfinite(sigma_loc_px_arr) & np.isfinite(I_tot_arr) & (I_tot_arr > 0)
+                    # ---- LEFT: per-spot sigma_loc (px) against the height of the spot in units of the noise ----
+                    # sigma_loc of a spot is about 0.798 x noise / height for a round Gaussian (the closed form of
+                    # the Cramér-Rao bound; the width cancels), so the points lie on a line of slope -1; a point
+                    # above the line is an elongated or tilted fit. No unit is needed on either axis.
+                    loc_df_diag = ds.get('loc_df')
+                    snr_arr = None
+                    if loc_df_diag is not None and {'amp', 'noise_sd'}.issubset(loc_df_diag.columns):
+                        with np.errstate(divide='ignore', invalid='ignore'):
+                            snr_arr = (np.abs(loc_df_diag['amp'].to_numpy(dtype=np.float64))
+                                       / loc_df_diag['noise_sd'].to_numpy(dtype=np.float64))
+                    if sigma_loc_px_arr is not None and snr_arr is not None and len(snr_arr) == len(sigma_loc_px_arr):
+                        m = np.isfinite(sigma_loc_px_arr) & np.isfinite(snr_arr) & (snr_arr > 0) & (sigma_loc_px_arr > 0)
                         if m.any():
-                            sig_nm = sigma_loc_px_arr[m] * pix_nm
-                            I_use = I_tot_arr[m]
-                            ax_sc.scatter(I_use, sig_nm, c='tab:blue', s=2, alpha=0.5,
+                            sig_px = sigma_loc_px_arr[m]
+                            x_use = snr_arr[m]
+                            ax_sc.scatter(x_use, sig_px, c='tab:blue', s=2, alpha=0.5,
                                            label=f'spots (n={int(m.sum())})')
-                            # Thompson theory line: σ² = (s² + a²/12)/N + 8π s⁴ b² / (a² N²)
-                            if psf_sigma_px_arr is not None and bg_var_arr is not None:
-                                m2 = m & np.isfinite(psf_sigma_px_arr) & np.isfinite(bg_var_arr) & (bg_var_arr > 0)
-                                if m2.sum() > 10:
-                                    s_nm_med = float(np.median(psf_sigma_px_arr[m2])) * pix_nm
-                                    b_med = float(np.median(bg_var_arr[m2]))
-                                    a = pix_nm
-                                    Ngrid = np.logspace(np.log10(max(I_use.min(), 1.0)),
-                                                        np.log10(I_use.max()), 200)
-                                    th = np.sqrt((s_nm_med ** 2 + a ** 2 / 12.0) / Ngrid
-                                                 + 8.0 * np.pi * s_nm_med ** 4 * b_med
-                                                 / (a ** 2 * Ngrid ** 2))
-                                    ax_sc.plot(Ngrid, th, 'r-', lw=1.6,
-                                                label=f'Thompson (s={s_nm_med:.0f} nm, b²={b_med:.0f})')
-                                    ax_sc.plot(Ngrid, s_nm_med / np.sqrt(Ngrid), 'k--', lw=0.8,
-                                                label='shot-noise s/√N')
+                            x_grid = np.logspace(np.log10(x_use.min()), np.log10(x_use.max()), 200)
+                            ax_sc.plot(x_grid, np.sqrt(2.0 / np.pi) / x_grid, 'r-', lw=1.6,
+                                        label='round spot: 0.798 × noise / height')
+                            med_px = float(np.median(sig_px))
+                            rms_px = float(np.sqrt(np.mean(sig_px ** 2)))
+                            ax_sc.axhline(med_px, color='#dddddd', ls='--', lw=1.0, label=f'median = {med_px:.3g} px')
+                            ax_sc.axhline(rms_px, color='tab:orange', ls='-', lw=1.2,
+                                           label=f'root mean square = {rms_px:.3g} px')
                             ax_sc.set_xscale('log'); ax_sc.set_yscale('log')
-                            ax_sc.set_xlabel('I = volume of the fitted Gaussian (camera units)')
-                            ax_sc.set_ylabel('σ_loc (nm)')
-                            ax_sc.set_title(f'Per-spot CRLB σ_loc vs I — {name}')
+                            ax_sc.set_xlabel('height of the spot / noise  (|amp| / noise_sd)')
+                            ax_sc.set_ylabel('σ_loc (px)')
+                            ax_sc.set_title(f'Per-spot CRLB σ_loc vs height / noise — {name}')
                             ax_sc.grid(True, alpha=0.3, which='both')
                             ax_sc.legend(fontsize=7, loc='best')
                         else:
@@ -7430,7 +8055,8 @@ class FreeTraceGUI(QMainWindow):
                             color = state_pal[r['total_states'].index(st) % len(state_pal)]
                         except Exception:
                             color = state_pal[0]
-                        ok = '✓ scan ran' if st in md_keys else '✗ scan skipped (no diffusion signal)'
+                        why = (r.get('scan_skip_reason') or {}).get(st, 'no reason recorded')
+                        ok = '✓ scan ran' if st in md_keys else f'✗ scan skipped: {why}'
                         nf_lines.append((f'State {st}: MSD(τ=1)={msd1:.4g}  S/N={snr:.2f}  {ok}',
                                          color, None, None))
                         # Compute TA-EA MSD up to MAX_TAU_DIAG
@@ -7441,11 +8067,7 @@ class FreeTraceGUI(QMainWindow):
                             tdf = tdf[tdf['state'] == st]
                         if tdf is None or len(tdf) == 0:
                             continue
-                        trajs_st = []
-                        for _, g in tdf.groupby('traj_idx'):
-                            g = g.sort_values('frame')
-                            if len(g) >= 2:
-                                trajs_st.append(g[['frame', 'x', 'y']].to_numpy(dtype=np.float64))
+                        trajs_st = _trajs_from_traces_df(tdf, st, min_length=2)      # on their true frames
                         if not trajs_st:
                             continue
                         taus = np.arange(1, MAX_TAU_DIAG + 1)
@@ -7458,25 +8080,26 @@ class FreeTraceGUI(QMainWindow):
                                     continue
                                 dx = tr[tau:, 1] - tr[:-tau, 1]
                                 dy = tr[tau:, 2] - tr[:-tau, 2]
-                                sds.append(np.concatenate([dx ** 2, dy ** 2]))
-                            if sds:
-                                a = np.concatenate(sds)
+                                seen = np.isfinite(dx) & np.isfinite(dy)          # both frames observed
+                                sds.append(np.concatenate([dx[seen] ** 2, dy[seen] ** 2]))
+                            a = np.concatenate(sds) if sds else np.array([])
+                            if a.size > 1:
                                 msd[ti] = float(a.mean())
                                 sem[ti] = float(a.std(ddof=1) / np.sqrt(max(len(a), 1)))
                         m = np.isfinite(msd) & (msd > 0)
                         if not m.any():
                             continue
-                        label = f'State {st} TA-EA MSD' if len(states) > 1 else 'TA-EA MSD'
+                        label = f'State {st} MSD per axis' if len(states) > 1 else 'MSD per axis'
                         ax_bar.errorbar(taus[m], msd[m], yerr=sem[m], fmt='o-',
                                          color=color, lw=1.2, ms=4, capsize=2, label=label)
                         any_curve = True
                     if noise_floor > 0:
-                        ax_bar.axhline(noise_floor, ls='-.', color='black', lw=0.9, alpha=0.7,
+                        ax_bar.axhline(noise_floor, ls='-.', color='#dddddd', lw=1.1, alpha=0.9,
                                         label=fr'noise floor $2\sigma_{{loc}}^2$={noise_floor:.3g}')
                     if any_curve:
                         ax_bar.set_xscale('log'); ax_bar.set_yscale('log')
                     ax_bar.set_xlabel('τ (frames)')
-                    ax_bar.set_ylabel('TA-EA MSD (px²)')
+                    ax_bar.set_ylabel('MSD per axis (px²)')
                     ax_bar.set_title('MSD(τ) vs noise floor')
                     ax_bar.grid(True, which='both', alpha=0.3)
                     ax_bar.legend(fontsize=7, loc='best')
@@ -7493,6 +8116,7 @@ class FreeTraceGUI(QMainWindow):
                     if not md_per_st:
                         continue
                     fig3, ax3, ax3_stats = _make_fig_with_stats()
+                    hover_series = []            # (deltas, H, colour) per curve, for the box under the mouse
                     name = r['name']
                     states_in_md = sorted(md_per_st.keys())
                     state_pal = sns.color_palette('tab10', n_colors=max(len(r['total_states']), 1))
@@ -7523,6 +8147,7 @@ class FreeTraceGUI(QMainWindow):
                         nonconv_mask = finite & (~converged)
                         ax3.plot(deltas[finite], H_est[finite], '-', color=color, alpha=0.6,
                                  label=f'State {st}' if len(states_in_md) > 1 else name)
+                        hover_series.append((deltas[finite], H_est[finite], color))
                         if np.any(conv_mask):
                             ax3.scatter(deltas[conv_mask], H_est[conv_mask], color=color,
                                         s=30, edgecolors='none')
@@ -7668,7 +8293,9 @@ class FreeTraceGUI(QMainWindow):
                     ax3.legend(fontsize=7, loc='best')
                     _fill_stats_panel(ax3_stats, stat_lines)
                     safe_name = ''.join(c if c.isalnum() or c in '-_' else '_' for c in name)
-                    section3.add_widget(_make_canvas(fig3, save_name=f'multi_delta_H_{safe_name}'))
+                    canvas3 = _make_canvas(fig3, save_name=f'multi_delta_H_{safe_name}')
+                    _attach_H_hover(canvas3, ax3, hover_series)
+                    section3.add_widget(canvas3)
                 # Section3 addWidget moved to the end. // Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
 
                 # ---- Drift / sensitivity / reliability — 4 supplementary panels ----  # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-28
@@ -8180,12 +8807,17 @@ class FreeTraceGUI(QMainWindow):
         # back to a sequential index. Naming scheme:
         #   1D Displacement panels are tagged 'displacement_1d_<n>'; multi-Δ panels are
         #   tagged 'multi_delta_H_<dataset>'.
-        saved = 0
+        data_tag = self._file_tag([r['name'] for r in (self._adv_stats_results or [])] or ['data'])
+        named = []
         for i, canvas in enumerate(self._adv_stats_canvases):
             tag = getattr(canvas, '_save_name', None) or f'adv_plot_{i}'
-            path = os.path.join(save_dir, f'{tag}.png')
-            canvas.figure.savefig(path, dpi=150, bbox_inches='tight', transparent=True)
-            saved += 1
+            if tag.startswith('displacement_1d_') or tag.startswith('adv_plot_'):
+                tag = f'{tag}_{data_tag}'                 # these names carry no dataset of their own
+            named.append((f'{tag}.png', canvas.figure))
+        saved = self._save_named_figures(named, save_dir)
+        if saved is None:
+            self._adv_stats_status_label.setText("Nothing saved: the existing files were kept.")
+            return
         self._adv_stats_status_label.setText(f"Saved {saved} plots to {save_dir}")
 
     def _on_save_adv_stats_data(self):  # Modified by Claude (claude-opus-4-7, Anthropic AI) - 2026-04-29
@@ -8201,6 +8833,22 @@ class FreeTraceGUI(QMainWindow):
         save_dir = QFileDialog.getExistingDirectory(self, "Select directory to save scan data")
         if not save_dir:
             return
+        # the files a merged run was made of are written into the header of its file
+        merged_from = [ds['video_name'] for ds in getattr(self, '_adv_stats_datasets', [])]
+        planned = []
+        for r in results:
+            safe = ''.join(c if c.isalnum() or c in '-_' else '_' for c in r['name'])
+            planned += [f'{safe}_S{st}_multi_delta.csv' for st in (r.get('multi_delta_per_state') or {})]
+        existing = [f for f in planned if os.path.exists(os.path.join(save_dir, f))]
+        if existing:
+            answer = QMessageBox.question(
+                self, "Replace existing files?",
+                f"{len(existing)} of the {len(planned)} files already exist in\n{save_dir}\n"
+                f"({', '.join(existing[:4])}{', ...' if len(existing) > 4 else ''}).\n\nReplace them?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                self._adv_stats_status_label.setText("Nothing saved: the existing files were kept.")
+                return
         written = 0
         for r in results:
             md_per_st = r.get('multi_delta_per_state') or {}
@@ -8227,6 +8875,7 @@ class FreeTraceGUI(QMainWindow):
                 # Header lines with the plug-in parameters used by the scan.
                 header_lines = [
                     f'# dataset = {name}',
+                    f'# files = {"; ".join(merged_from) if merged_from else name}',
                     f'# state = {st}',
                     f'# K_estim_px2_per_frame_2H = {K_per_state.get(st)}',
                     f'# sigma_loc_rms_px = {sigma_loc_rms_px}',
@@ -8268,12 +8917,15 @@ inside it.</p>
 <ul>
   <li><i>Lower</i> = Δ = 1, hard-coded. No auto-shift.</li>
   <li><i>Upper</i> = Δ_max, auto-selected per state as the largest Δ ≤ 75
-      (cap) for which the number of independent Δ-span ratio chains is ≥ 30;
-      the walk is monotone and stops at the first Δ that fails the count.</li>
+      (cap) for which the number of complete Δ-span ratios is ≥ 30; the search
+      stops when three time spans in a row hold fewer.</li>
 </ul>
-<p>A per-Δ point inside that range is rendered only when all three gates
-pass: n_ratios ≥ 30, the corrected-Cauchy MLE converges, and the CRLB n_eff
-is finite — otherwise the point is dropped (NaN).</p>
+<p>A per-Δ point inside that range is drawn when n_ratios ≥ 30 and the corrected-Cauchy
+fit gives a value: a filled marker when the fit converged, a hollow marker when it did
+not (read such a point with caution). The shaded band is drawn where the CRLB n_eff is
+finite. A ratio at time span Δ needs the positions at frames t, t+Δ and t+2Δ; it is left
+out when the molecule was not seen in one of them. Moving the mouse over the curve shows
+the estimate Ĥ of the nearest point.</p>
 <p><b>Effective bounds</b> (where the curve is statistically trustworthy —
 set by the trust-band overlay below):</p>
 <ul>
@@ -8288,8 +8940,8 @@ set by the trust-band overlay below):</p>
       inside the mechanical Δ_max.</li>
 </ul>
 <p><b>Trust-band overlay</b> (brown / tan): Δs are flagged untrustworthy when either
-the statistical CRLB (σ_Ĥ) or the bias proxy (|Ĥ-spread| under σ_loc·{√0.5, √2})
-exceeds a precision target ε. Two ε levels — ε=0.05 (loose) and ε=0.01 (strict).
+the statistical CRLB (σ_Ĥ) or the bias proxy (|∂Ĥ/∂σ²|·σ_loc², the shift of Ĥ for an
+error of 100 % on σ_loc²) exceeds a precision target ε. Two ε levels — ε=0.05 (loose) and ε=0.01 (strict).
 Note: the bias gate is a deterministic σ_loc²-misspecification sensitivity, not a
 probabilistic CI — sharing ε with the CRLB precision gate is a convention.</p>
 <ul>
@@ -8304,8 +8956,8 @@ because n_eff(Δ) jumps in steps when Δ crosses a trajectory-length cluster
 (driving σ_H_CRLB up and down). Read alternating bands as "the data is
 straddling the threshold in this Δ-region", not as "trust transitions
 genuinely multiple times". Treat the whole alternating region as borderline.</p>
-<p>The bias proxy uses a saturation guard: when both σ_loc perturbations clamp at the
-same H bound (degenerate inversion), spread is forced to +∞.</p>
+<p>Where the bias proxy cannot be computed (the location of the Cauchy does not depend
+on H there), the Δ is counted as failing the gate.</p>
 
 <h3>2. Pairwise |Z| significance matrix — three trust-subset variants</h3>
 <p>For each pair of Δ values, the matrix shows
@@ -8343,13 +8995,17 @@ clean Gaussian indicates a single diffusive regime; visible heavy tails or a cen
 spike suggest mixed populations or motion blur.</p>
 
 <h3>4. Noise-floor diagnostic</h3>
-<p><b>Left:</b> per-spot σ_loc (CRLB-derived) plotted against per-spot photon count
-<i>I</i>. The red Thompson line is the theoretical Cramér–Rao bound at the dataset's
-median PSF size and background. Spots hugging the red line means localisation is
-shot-noise-limited (good); systematic offset above means residual systematic error
-(drift, calibration, etc.).</p>
+<p><b>Left:</b> per-spot σ_loc (Cramér–Rao bound, in pixels) plotted against the
+height of the spot divided by the noise of its fit (<code>|amp| / noise_sd</code>).
+The red line is the bound of a round Gaussian, 0.798 × noise / height, whatever its
+width. Spots on the line are round; spots above it are elongated or tilted fits,
+less precise in one direction. The dashed light-grey line is the median over the spots
+and the orange line their root mean square, the value put in the σ_loc box: when the
+two are far apart, a few weak spots carry the pooled value.</p>
 <p><b>Right:</b> ensemble TA-MSD(τ) on log-log axes with the noise floor 2σ_loc²
-drawn as a dashed black horizontal line. The MSD curve must sit clearly above the
+drawn as a light-grey dash-dotted horizontal line. The curve is the mean squared displacement
+per axis (x and y pooled), in px²: it is twice the value of the "TA-EA-SD / 4" curve of the
+Basic Stats tab, which takes both axes together and divides by 4. The MSD curve must sit clearly above the
 floor and grow with τ for diffusion to be detectable. Curves that flatten near the
 floor at small τ are dominated by localisation noise and the corrected Cauchy fit
 will be skipped (status flagged in the stats panel).</p>
@@ -8393,10 +9049,11 @@ not here.</p>
       (<code>amp</code>), its widths and the noise of the fit (<code>noise_sd</code>);
       the box holds the root mean square over the spots. Can be edited to override (e.g., to plug in a fiducial-bead
       calibration).</li>
-  <li><b>Pixel size (μm/px)</b>, <b>Frame rate (s)</b>: scaling for displacements
-      and times in the 1D Displacement / TA-MSD plots only — the multi-Δ scan and
-      K_estim are computed in raw pixel/frame units.</li>
-  <li><b>Min traj length</b>: trajectories shorter than this are dropped.</li>
+  <li><b>Pixel size (μm/px)</b>, <b>Frame interval (s)</b>: scaling for displacements
+      in the 1D Displacement plot only (pixel size); the multi-Δ scan, K_estim and the
+      noise-floor diagnostic are computed in raw pixel/frame units, so the frame interval
+      changes no panel of this tab.</li>
+  <li><b>Min trajectory length</b>: trajectories shorter than this are dropped.</li>
   <li><b>R</b>: motion-blur fraction τ_exp/Δt ∈ [0,1]. 0 = instantaneous capture; 1 =
       full-frame integration. <i>Assumes uniform illumination over the exposure
       window τ_exp; non-uniform / pulsed illumination would require a different
@@ -8477,7 +9134,10 @@ not here.</p>
         io_grid.addWidget(self._btn_input, 0, 2)
 
         io_grid.addWidget(QLabel("Output folder:"), 1, 0)
-        self._output_path = QLineEdit("outputs")
+        self._output_path = QLineEdit("")
+        self._output_path.setPlaceholderText("next to input")       # (short: the box is narrow; the tooltip says the rest)
+        self._output_path.setToolTip("Folder for the result files. Left empty, the results go to a folder named\n"
+                                     "'outputs' next to the input video (or inside the input folder in batch mode).")
         io_grid.addWidget(self._output_path, 1, 1)
         btn_out = QPushButton("Browse")
         btn_out.clicked.connect(self._browse_output)
@@ -8500,7 +9160,7 @@ not here.</p>
         self._psf_sigma.lineEdit().setReadOnly(True)  # values are chosen with the arrows: 0.5, 1.0, 1.5, ...
         self._psf_sigma.setToolTip(
             "Width of the PSF: standard deviation (1 sigma) of a spot, in pixels.\n"
-            "The sliding window for particle localisation is set from it so that it contains the PSF:\n"
+            "The sliding window for molecule localisation is set from it so that it contains the PSF:\n"
             "2 x ceil(3 x sigma) + 1 pixels (7 for 1.0, 11 for 1.5, 13 for 2.0).")
         basic_grid.addWidget(self._psf_sigma, 0, 1)
 
@@ -8535,7 +9195,7 @@ not here.</p>
 
         adv_grid.addWidget(QLabel("Graph depth (\u0394t):"), 0, 0)
         self._graph_depth = QSpinBox()
-        self._graph_depth.setRange(1, 10)
+        self._graph_depth.setRange(1, 5)              # the program uses at most 5
         self._graph_depth.setValue(3)
         self._graph_depth.setToolTip("Number of future frames considered for trajectory reconnection.")
         adv_grid.addWidget(self._graph_depth, 0, 1)
@@ -8548,7 +9208,7 @@ not here.</p>
         self._jump_threshold.setToolTip("Max jump distance in pixels. 0 = inferred automatically.")
         adv_grid.addWidget(self._jump_threshold, 1, 1)
 
-        self._fbm_mode = QCheckBox("fBm mode (NN inference for alpha/K)")
+        self._fbm_mode = QCheckBox("fBm mode (NN inference for H/K)")
         self._fbm_mode.setChecked(True)
         self._fbm_mode.setToolTip("Use fractional Brownian motion model for tracking. Requires ONNX model files.")
         adv_grid.addWidget(self._fbm_mode, 2, 0, 1, 2)
@@ -8650,7 +9310,7 @@ not here.</p>
         preview_layout.setContentsMargins(4, 4, 4, 4)
         preview_layout.setSpacing(4)
 
-        self._preview_info_label = QLabel("Click 'Preview' to run localization on the middle 50 frames.") # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
+        self._preview_info_label = QLabel("Click 'Preview' to run localisation on the middle 50 frames.") # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
         self._preview_info_label.setStyleSheet("color:#999; font-size:12px;")
         self._preview_info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         preview_layout.addWidget(self._preview_info_label)
@@ -8693,6 +9353,7 @@ not here.</p>
         self._rescale_help_image()
         # Debounce: wait 80 ms after the last resize before updating fonts
         self._resize_timer.start(80)
+        QTimer.singleShot(120, self._refit_class_trajectories)
 
     def _apply_fonts(self):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
         current_scale = self._scale()
@@ -8754,6 +9415,9 @@ not here.</p>
             self._output_path.setText(path)
 
     def _on_run(self):
+        if ((self._worker is not None and self._worker.isRunning())
+                or (self._preview_worker is not None and self._preview_worker.isRunning())):
+            return                                # a run or a Preview is still working
         if not self._binary:
             QMessageBox.warning(
                 self, "Binary not found",
@@ -8776,7 +9440,13 @@ not here.</p>
             QMessageBox.warning(self, "File not found", f"Cannot find:\n{input_path}")
             return
 
-        output_dir = self._output_path.text().strip() or "outputs"
+        output_dir = self._output_path.text().strip()
+        if not output_dir:
+            # no folder given: next to the input, not in the folder of the program (which may be an installation
+            # folder that the user never opens)
+            base = input_path if os.path.isdir(input_path) else os.path.dirname(os.path.abspath(input_path))
+            output_dir = os.path.join(base, "outputs")
+        output_dir = os.path.abspath(output_dir)
 
         # Build command arguments
         args = []
@@ -8811,6 +9481,7 @@ not here.</p>
         self._progress_history = []
         self._run_timer.start()
         self._run_btn.setEnabled(False)
+        self._preview_btn.setEnabled(False)      # no Preview during a run: it would start a second program
         self._stop_btn.setEnabled(True)
         self._tabs.setCurrentIndex(0)
 
@@ -8824,12 +9495,16 @@ not here.</p>
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
             self._append_log("Cancellation requested...")
+        if self._preview_worker and self._preview_worker.isRunning():
+            self._append_log("Stopping the preview...")
+            self._preview_worker.cancel()
 
     def closeEvent(self, event):
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait(5000)
         if self._preview_worker and self._preview_worker.isRunning():
+            self._preview_worker.cancel()                 # ends its program: no wait of 5 seconds, nothing left running
             self._preview_worker.wait(5000)
         super().closeEvent(event)
 
@@ -8906,6 +9581,8 @@ not here.</p>
                 video_stem = os.path.splitext(os.path.basename(video_path))[0]
                 self._load_results(message, video_stem)  # Single file: filter by stem
             self._tabs.setCurrentIndex(1)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
+        elif message == "Cancelled by user.":
+            self._append_log("Run stopped by the user.")           # a wanted stop is not an error: no box
         else:
             self._append_log(f"Failed: {message}")
             QMessageBox.critical(self, "FreeTrace error", message)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
@@ -8930,9 +9607,12 @@ not here.</p>
             return
         if self._preview_worker and self._preview_worker.isRunning():
             return
+        if self._worker is not None and self._worker.isRunning():
+            return                                # a run is still working
 
         self._preview_btn.setEnabled(False)
         self._run_btn.setEnabled(False)
+        self._stop_btn.setEnabled(True)                   # Stop also ends a Preview
         self._progress_bar.setValue(0)
         self._stage_label.setText("Preview")
         self._tabs.setCurrentIndex(0)
@@ -8968,6 +9648,10 @@ not here.</p>
         self._reset_buttons()
         if success:
             self._tabs.setCurrentIndex(2)  # switch to Preview tab
+        elif message == "Cancelled by user.":
+            self._append_log("Preview stopped by the user.")       # a wanted stop is not an error: no box
+            self._progress_bar.setValue(0)
+            self._stage_label.setText("")
         else:
             self._append_log(f"✗ {message}")
             QMessageBox.warning(self, "Preview", message)
@@ -8993,7 +9677,7 @@ not here.</p>
     _PREVIEW_DARK_COLOUR = (0, 255, 255)        # cyan
 
     def _add_preview_crosses(self, coords):
-        """Mark the localizations (y, x[, dark]) of the shown preview frame with crosses: red, or cyan when dark."""
+        """Mark the localisations (y, x[, dark]) of the shown preview frame with crosses: red, or cyan when dark."""
         cross = QPainterPath()
         inner, outer = self._PREVIEW_CROSS_INNER, self._PREVIEW_CROSS_OUTER
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
@@ -9014,7 +9698,7 @@ not here.</p>
             item.setPos(x + 0.5, y + 0.5)
 
     def _show_preview_frame(self, frame_idx):
-        """Render a single preview frame with its localizations marked by crosses (red: bright, cyan: dark)."""
+        """Render a single preview frame with its localisations marked by crosses (red: bright, cyan: dark)."""
         if self._preview_images is None or frame_idx >= len(self._preview_images):
             return
 
@@ -9050,9 +9734,15 @@ not here.</p>
         if not paths:
             return
         paths = sorted(paths)  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
+        previous_datasets = list(self._loaded_datasets)
         self._loaded_datasets = []
         for path in paths:
             self._load_data_from_file(path)
+        if not self._loaded_datasets:
+            # nothing could be loaded (a message was shown): the data on screen stay the loaded data, so
+            # that the display, the exports and the saved plots go on meaning the same thing
+            self._loaded_datasets = previous_datasets
+            return
 
     def _load_data_from_file(self, selected_path):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
         """Load a single video's data and add it to the loaded datasets."""
@@ -9111,6 +9801,16 @@ not here.</p>
                 QMessageBox.warning(self, "Invalid traces file",
                                     "Columns frame, x, y must be numeric.")
                 return
+
+            # a trajectory without a value of H or K cannot be placed in the H-K plot
+            no_value = ~(np.isfinite(df['H'].to_numpy(dtype=float)) & np.isfinite(df['K'].to_numpy(dtype=float)))
+            if no_value.any():
+                df = df[~no_value].reset_index(drop=True)
+                QMessageBox.warning(self, "Trajectories left out",
+                                    f"{int(no_value.sum())} trajectories of {os.path.basename(diffusion_path)} have no "
+                                    f"value of H or K and are left out of the plot.")
+                if len(df) == 0:
+                    return
 
             fname = os.path.basename(diffusion_path)
             video_name = fname.replace('_diffusion.csv', '')
@@ -9177,6 +9877,12 @@ not here.</p>
                 QMessageBox.warning(self, "No boundaries", "No boundary data found in file.")
                 return
             self._hk_canvas.set_boundaries_data(boundaries)
+            labels = self._hk_canvas.get_region_data().get('labels')
+            if labels is not None and len(labels) > 0 and len(set(np.asarray(labels).tolist())) < 2:
+                QMessageBox.warning(self, "Boundary divides nothing",
+                                    f"With the loaded boundary all {len(labels)} trajectories shown fall in one "
+                                    f"region.\nIt was probably drawn on data with other values of H and K. "
+                                    f"Check it on the plot, or draw a new one.")
         except Exception as e:
             QMessageBox.critical(self, "Error loading boundary", str(e))
 
@@ -9243,7 +9949,8 @@ not here.</p>
             panel_layout.addWidget(title)
 
             scene = QGraphicsScene()
-            view = QGraphicsView(scene)
+            view = PreviewView()                  # fits its picture again whenever it is shown or resized
+            view.setScene(scene)
             view.setRenderHint(QPainter.RenderHint.Antialiasing)
             view.setStyleSheet("background:#0a0a0a; border:1px solid #333;")
             view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -9309,6 +10016,7 @@ not here.</p>
         container.setMinimumWidth(total_w)
         container.setFixedHeight(self._traj_scroll.viewport().height())
         self._traj_scroll.setWidget(container)
+        self._traj_laid_out_for = (self._traj_scroll.viewport().width(), self._traj_scroll.viewport().height())
         # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
 
     def _update_stats_display(self):
@@ -9358,6 +10066,39 @@ not here.</p>
 
         self._stats_label.setText("<br>".join(lines))
 
+    def _clear_earlier_export(self, save_dir, video_names, kind, json_name):
+        """Before an export into save_dir: the files an earlier export of the same videos left there
+        (<video>_<kind>_*_traces.csv / _diffusion.csv and the boundaries file) would mix with the new ones, e.g.
+        'region_2' of an earlier split beside the new 'region_0' and 'region_1'. The user is asked; with Yes they
+        are removed, with No nothing is exported. Returns True when the export may go on."""
+        old = []
+        try:
+            for f in sorted(os.listdir(save_dir)):
+                for v in video_names:
+                    if f.startswith(f"{v}_{kind}_") and (f.endswith("_traces.csv") or f.endswith("_diffusion.csv")):
+                        old.append(f)
+                        break
+            if os.path.exists(os.path.join(save_dir, json_name)):
+                old.append(json_name)
+        except OSError:
+            return True
+        if not old:
+            return True
+        shown = ", ".join(old[:4]) + (", ..." if len(old) > 4 else "")
+        answer = QMessageBox.question(
+            self, "Replace the earlier export?",
+            f"{len(old)} files of an earlier export of the same video(s) are in\n{save_dir}\n({shown}).\n\n"
+            f"They will be removed and replaced by the new export. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        for f in old:
+            try:
+                os.remove(os.path.join(save_dir, f))
+            except OSError:
+                pass
+        return True
+
     def _on_export_classification(self):  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-18
         """Export classified trajectories to CSV files, per video and per region."""
         data = self._hk_canvas.get_region_data()
@@ -9369,6 +10110,9 @@ not here.</p>
         save_dir = QFileDialog.getExistingDirectory(self, "Select export folder",
                                                      self._output_dir or "")
         if not save_dir:
+            return
+        if not self._clear_earlier_export(save_dir, [ds['video_name'] for ds in self._loaded_datasets],
+                                          'region', 'classification_boundaries.json'):
             return
 
         try:
@@ -9438,8 +10182,14 @@ not here.</p>
         )
         if not path:
             return
+        previous_datasets = list(self._roi_datasets)
         self._roi_datasets = []
         self._roi_load_single(path)
+        if not self._roi_datasets:
+            # nothing could be loaded (a message was shown): the data on screen stay the loaded data, so
+            # that the display, the exports and the saved plots go on meaning the same thing
+            self._roi_datasets = previous_datasets
+            return
 
     def _roi_load_single(self, selected_path):
         """Load a single video's data for ROI tab."""
@@ -9655,10 +10405,10 @@ not here.</p>
                 all_K.append(np.full(n_traj, np.nan))
 
         if not has_diff:
-            self._roi_hk_title.setText("H-K Scatter Colored by ROI (no diffusion data)")
+            self._roi_hk_title.setText("H-K Scatter Coloured by ROI (no diffusion data)")
             return
 
-        self._roi_hk_title.setText("H-K Scatter Colored by ROI")
+        self._roi_hk_title.setText("H-K Scatter Coloured by ROI")
         H = np.concatenate(all_H)
         K = np.concatenate(all_K)
         valid = ~(np.isnan(H) | np.isnan(K))
@@ -9713,9 +10463,10 @@ not here.</p>
         xl = self._roi_hk_scene.addSimpleText("H (Hurst exponent)", scene_font)
         xl.setBrush(pen_text)
         xl.setPos(ML + PW / 2 - 100, MT + PH + 45)
-        yl = self._roi_hk_scene.addSimpleText("K", scene_font)
+        yl = self._roi_hk_scene.addSimpleText("K (px²/frame^2H)", scene_font)
         yl.setBrush(pen_text)
-        yl.setPos(8, MT + PH / 2 - 12)
+        yl.setRotation(-90)
+        yl.setPos(2, MT + PH / 2 + yl.boundingRect().width() / 2)
 
         # Render dots as pixmap
         pix = QPixmap(total_w, total_h)
@@ -9784,6 +10535,12 @@ not here.</p>
                     QMessageBox.warning(self, "No shapes", "No ROI shape data found in file.")
                     return
                 self._roi_canvas.set_shapes_data(shapes)
+            labels = self._roi_canvas.get_roi_data().get('labels')
+            if labels is not None and len(labels) > 0 and len(set(np.asarray(labels).tolist())) < 2:
+                QMessageBox.warning(self, "Shapes divide nothing",
+                                    f"With the loaded shapes all {len(labels)} trajectories shown fall in one "
+                                    f"region.\nThe shapes were probably made for another field of view. Check "
+                                    f"them on the plot, or draw new ones.")
         except Exception as e:
             QMessageBox.critical(self, "Error loading ROI", str(e))
     # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-26
@@ -9799,6 +10556,9 @@ not here.</p>
         save_dir = QFileDialog.getExistingDirectory(self, "Select export folder",
                                                      self._output_dir or "")
         if not save_dir:
+            return
+        if not self._clear_earlier_export(save_dir, [ds['video_name'] for ds in self._roi_datasets],
+                                          'roi', 'roi_boundaries.json'):
             return
 
         try:
@@ -9876,6 +10636,50 @@ not here.</p>
             w.deleteLater()
         self._result_widgets.clear()
 
+        # Where the results are, and the run in numbers
+        if os.path.isdir(output_dir):
+            folder = os.path.abspath(output_dir)
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 4, 0, 4)
+            where = QLabel(f"<b>Results folder:</b> {folder}")
+            where.setWordWrap(True)
+            where.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            where.setStyleSheet(f"color:#ccc; font-size:{self._f(13)}px;")
+            row_layout.addWidget(where, 1)
+            open_btn = QPushButton("Open folder")
+            open_btn.setToolTip("Opens the results folder in the file manager.")
+            open_btn.clicked.connect(lambda _checked=False, d=folder: _open_folder(d))
+            row_layout.addWidget(open_btn, 0)
+            self._results_layout.addWidget(row)
+            self._result_widgets.append(row)
+            numbers = []
+            try:
+                if video_stem:
+                    loc_file = os.path.join(folder, video_stem + "_loc.csv")
+                    traces_file = os.path.join(folder, video_stem + "_traces.csv")
+                    if os.path.exists(loc_file):
+                        loc_frames = pd.read_csv(loc_file, usecols=['frame'])['frame']
+                        numbers.append(f"{len(loc_frames):,} spots localised in {loc_frames.nunique():,} frames")
+                    if os.path.exists(traces_file):
+                        ids = pd.read_csv(traces_file, usecols=['traj_idx'])['traj_idx']
+                        lengths = ids.value_counts()
+                        if len(lengths):
+                            numbers.append(f"{len(lengths):,} trajectories (median length {int(lengths.median())} "
+                                           f"points, longest {int(lengths.max())})")
+                else:
+                    n_sets = len([f for f in os.listdir(folder) if f.endswith("_traces.csv")])
+                    if n_sets:
+                        numbers.append(f"results of {n_sets} video(s) in this folder")
+            except Exception:
+                numbers = []                      # the numbers are a convenience: never an error because of them
+            if numbers:
+                summary = QLabel(" · ".join(numbers))
+                summary.setWordWrap(True)
+                summary.setStyleSheet(f"color:#8bc34a; font-size:{self._f(14)}px; margin-bottom:6px;")
+                self._results_layout.addWidget(summary)
+                self._result_widgets.append(summary)
+
         image_suffixes = {
             "Trajectory Map": "_traces.png",
             "Localisation Density": "_loc_2d_density.png",
@@ -9887,7 +10691,7 @@ not here.</p>
             for title, suffix in image_suffixes.items():
                 matches = [
                     f for f in os.listdir(output_dir)
-                    if f.endswith(suffix) and (not video_stem or f.startswith(video_stem))
+                    if f.endswith(suffix) and (not video_stem or f == video_stem + suffix)
                 ]
                 for fname in sorted(matches):
                     fpath = os.path.join(output_dir, fname)
@@ -9905,8 +10709,10 @@ not here.</p>
                     img_label = QLabel()
                     pixmap = QPixmap(fpath)
                     if not pixmap.isNull():
+                        # at most 600 pixels wide, and never wider than the panel (no cut picture on a laptop)
+                        fit_w = max(240, min(600, self._tabs.width() - 60)) if hasattr(self, '_tabs') else 600
                         pixmap = pixmap.scaledToWidth(
-                            600, Qt.TransformationMode.SmoothTransformation
+                            fit_w, Qt.TransformationMode.SmoothTransformation
                         )
                         img_label.setPixmap(pixmap)
                     else:
@@ -9917,7 +10723,7 @@ not here.</p>
                     self._result_widgets.append(img_label)
 
             # Also show CSV files
-            csv_files = sorted(f for f in os.listdir(output_dir) if f.endswith(".csv") and (not video_stem or f.startswith(video_stem)))  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
+            csv_files = sorted(f for f in os.listdir(output_dir) if f.endswith(".csv") and (not video_stem or f in (video_stem + "_loc.csv", video_stem + "_traces.csv", video_stem + "_diffusion.csv")))  # Modified by Claude (claude-opus-4-6, Anthropic AI) - 2026-03-19
             if csv_files:
                 header = QLabel(f"<b>Output files:</b>")
                 header.setStyleSheet(
