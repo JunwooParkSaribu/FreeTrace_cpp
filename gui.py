@@ -5599,7 +5599,18 @@ class FreeTraceGUI(QMainWindow):
         common_bins['K'] = _common_edges('K', lambda r: r['analysis_data1']['K'][r['analysis_data1']['K'] > 0] if 'K' in r['analysis_data1'].columns else pd.Series(dtype=float), 50, log_scale=True)
         common_bins['mean_jump_d'] = _common_edges('mean_jump_d', lambda r: r['analysis_data1']['mean_jump_d'], 50)
         common_bins['2d_displacement'] = _common_edges('2d_displacement', lambda r: r['analysis_data2']['2d_displacement'], 50)
-        common_bins['duration'] = _common_edges('duration', lambda r: r['analysis_data1']['duration'], 200)
+        # A duration is a whole number of frames (x the frame interval): one bin per frame step, centred on it. With
+        # a fixed number of bins most bins could hold no duration at all and showed as gaps between the bars.
+        def _duration_edges():
+            all_vals = pd.concat([r['analysis_data1']['duration'] for r in results_list], ignore_index=True).dropna()
+            step = float(self._stats_framerate.value())
+            if len(all_vals) == 0 or not step > 0:
+                return 200
+            first, last = int(round(all_vals.min() / step)), int(round(all_vals.max() / step))
+            if last - first > 20000:         # (a guard: never more bars than could be drawn)
+                return 200
+            return (np.arange(first, last + 2) - 0.5) * step
+        common_bins['duration'] = _duration_edges()
         common_bins['angle'] = _common_edges('angle', lambda r: r['analysis_data3']['angle'], 50)
 
         def _bins(key, default):
